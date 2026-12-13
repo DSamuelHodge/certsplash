@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "certsplash"
+version = "0.4.0"
+description = "CertSplash: Certified Support-Pruned Unified Entmax Flash Attention & Fused GQA Paged Decode"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.4",
+    "triton>=3.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["certsplash*"]

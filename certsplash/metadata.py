@@ -1,0 +1,258 @@
+"""Fused O(N*D) per-block key metadata kernels for exact Box ∩ Sphere upper bounds.
+
+For each key block B_j of size BLOCK_N:
+  - Box center:    c_j = 0.5 * (k_min + k_max)
+  - Box halfwidth: r_j = 0.5 * (k_max - k_min) >= 0
+  - Mean:          mu_j = mean_{i in B_j}(k_i)
+  - Std:           std_j = std_{i in B_j}(k_i)
+  - Sphere radius: R_j = max_{i in B_j} ||k_i - mu_j||_2
+
+Key algebraic identity for Tensor-Core Box upper bound:
+    sum_d max(q_d * k_min_d, q_d * k_max_d) == q @ c_j + |q| @ r_j
+which executes as two pure Tensor-Core GEMMs at 1/BLOCK_N the cost of Q @ K^T!
+Combined with the Cauchy-Schwarz Sphere bound:
+    U_sphere(q, B_j) = q @ mu_j + ||q||_2 * R_j
+the tightened upper bound U(q, B_j) = min(U_box, U_sphere) is provably >= max_{i in B_j} q @ k_i.
+"""
+
+from dataclasses import dataclass
+from typing import Optional
+
+import torch
+import triton
+import triton.language as tl
+
+
+@dataclass
+class BlockKeyMetadata:
+    """Per-block key statistics for exact bound-pruned prefill/training."""
+
+    k_center: torch.Tensor  # (B, H_kv, n_blocks, D) in K dtype
+    k_halfw: torch.Tensor   # (B, H_kv, n_blocks, D) in K dtype
+    k_mean: torch.Tensor    # (B, H_kv, n_blocks, D) in K dtype
+    k_radius: torch.Tensor  # (B, H_kv, n_blocks) in fp32
+    block_size: int
+
+
+@triton.jit
+def _block_metadata_kernel(
+    K,
+    K_CENTER,
+    K_HALFW,
+    K_MEAN,
+    K_RADIUS,
+    VARLEN,
+    stride_kb,
+    stride_kh,
+    stride_kn,
+    stride_kd,
+    stride_mb,
+    stride_mh,
+    stride_mp,
+    stride_md,
+    stride_rb,
+    stride_rh,
+    N_CTX,
+    IS_VARLEN: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+):
+    blk = tl.program_id(0)
+    h = tl.program_id(1)
+    b = tl.program_id(2)
+
+    seqlen = N_CTX
+    if IS_VARLEN:
+        seqlen = tl.load(VARLEN + b).to(tl.int32)
+
+    start_n = blk * BLOCK_N
+    offs_n = start_n + tl.arange(0, BLOCK_N)
+    offs_d = tl.arange(0, HEAD_DIM)
+    valid = offs_n < seqlen
+
+    k_ptrs = (
+        K
+        + b * stride_kb
+        + h * stride_kh
+        + offs_n[:, None] * stride_kn
+        + offs_d[None, :] * stride_kd
+    )
+    k = tl.load(k_ptrs, mask=valid[:, None], other=0.0).to(tl.float32)
+
+    valid_count = tl.sum(valid.to(tl.float32), axis=0)
+    out_meta = b * stride_mb + h * stride_mh + blk * stride_mp + offs_d * stride_md
+    out_rad = b * stride_rb + h * stride_rh + blk
+
+    if valid_count <= 0.0:
+        zeros = tl.zeros((HEAD_DIM,), dtype=tl.float32)
+        tl.store(K_CENTER + out_meta, zeros.to(K_CENTER.dtype.element_ty))
+        tl.store(K_HALFW + out_meta, zeros.to(K_HALFW.dtype.element_ty))
+        tl.store(K_MEAN + out_meta, zeros.to(K_MEAN.dtype.element_ty))
+        tl.store(K_RADIUS + out_rad, 0.0)
+        return
+
+    k_for_min = tl.where(valid[:, None], k, float("inf"))
+    k_for_max = tl.where(valid[:, None], k, -float("inf"))
+    k_min = tl.min(k_for_min, axis=0)
+    k_max = tl.max(k_for_max, axis=0)
+
+    k_center = 0.5 * (k_min + k_max)
+    # Small upward padding in fp16/bf16 rounding ensures the box bound remains strictly sound.
+    k_halfw = 0.5 * (k_max - k_min) * 1.002 + 1.0e-4
+
+    k_mean = tl.sum(k, axis=0) / valid_count
+    diff = tl.where(valid[:, None], k - k_mean[None, :], 0.0)
+    dist2 = tl.sum(diff * diff, axis=1)
+    k_rad = tl.sqrt(tl.max(dist2, axis=0)) * 1.002 + 1.0e-4
+
+    tl.store(K_CENTER + out_meta, k_center.to(K_CENTER.dtype.element_ty))
+    tl.store(K_HALFW + out_meta, k_halfw.to(K_HALFW.dtype.element_ty))
+    tl.store(K_MEAN + out_meta, k_mean.to(K_MEAN.dtype.element_ty))
+    tl.store(K_RADIUS + out_rad, k_rad)
+
+
+def compute_block_metadata(
+    k: torch.Tensor,
+    block_size: int = 64,
+    varlen: Optional[torch.Tensor] = None,
+) -> BlockKeyMetadata:
+    """Compute per-block Box (center/halfwidth) and Sphere (mean/radius) metadata for K.
+
+    Args:
+        k: Key tensor of shape (B, H_kv, N, D).
+        block_size: Key block size (must match prefill BLOCK_N, e.g., 64).
+        varlen: Optional (B,) int32 sequence lengths.
+    """
+    assert k.ndim == 4, f"Expected 4D key tensor (B, H_kv, N, D), got {tuple(k.shape)}"
+    B, H_kv, N, D = k.shape
+    n_blocks = triton.cdiv(N, block_size)
+
+    k_center = torch.empty((B, H_kv, n_blocks, D), device=k.device, dtype=k.dtype)
+    k_halfw = torch.empty((B, H_kv, n_blocks, D), device=k.device, dtype=k.dtype)
+    k_mean = torch.empty((B, H_kv, n_blocks, D), device=k.device, dtype=k.dtype)
+    k_radius = torch.empty((B, H_kv, n_blocks), device=k.device, dtype=torch.float32)
+
+    is_varlen = varlen is not None
+    grid = (n_blocks, H_kv, B)
+    _block_metadata_kernel[grid](
+        k,
+        k_center,
+        k_halfw,
+        k_mean,
+        k_radius,
+        varlen if is_varlen else k,
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        k.stride(3),
+        k_center.stride(0),
+        k_center.stride(1),
+        k_center.stride(2),
+        k_center.stride(3),
+        k_radius.stride(0),
+        k_radius.stride(1),
+        N,
+        IS_VARLEN=is_varlen,
+        BLOCK_N=block_size,
+        HEAD_DIM=D,
+        num_warps=4,
+    )
+    return BlockKeyMetadata(
+        k_center=k_center,
+        k_halfw=k_halfw,
+        k_mean=k_mean,
+        k_radius=k_radius,
+        block_size=block_size,
+    )
+
+
+@triton.jit
+def _paged_metadata_refresh_kernel(
+    K_CACHE,
+    PHYS_BLOCKS,
+    K_CENTER,
+    K_HALFW,
+    K_MEAN,
+    K_STD,
+    K_RADIUS,
+    stride_kb,
+    stride_kt,
+    stride_kh,
+    stride_kd,
+    stride_mb,
+    stride_mh,
+    stride_md,
+    stride_rb,
+    PAGE_SIZE: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+):
+    """Refresh all page stats (Box center/halfw + Gaussian mean/std + Sphere radius) in 1 launch."""
+    idx = tl.program_id(0)
+    h = tl.program_id(1)
+    phys = tl.load(PHYS_BLOCKS + idx).to(tl.int64)
+
+    offs_t = tl.arange(0, PAGE_SIZE)
+    offs_d = tl.arange(0, HEAD_DIM)
+    k_ptrs = (
+        K_CACHE
+        + phys * stride_kb
+        + offs_t[:, None] * stride_kt
+        + h * stride_kh
+        + offs_d[None, :] * stride_kd
+    )
+    k = tl.load(k_ptrs).to(tl.float32)
+
+    k_min = tl.min(k, axis=0)
+    k_max = tl.max(k, axis=0)
+    k_center = 0.5 * (k_min + k_max)
+    k_halfw = 0.5 * (k_max - k_min) * 1.002 + 1.0e-4
+
+    k_mean = tl.sum(k, axis=0) / PAGE_SIZE
+    diff = k - k_mean[None, :]
+    k_var = tl.sum(diff * diff, axis=0) / PAGE_SIZE
+    k_std = tl.sqrt(tl.maximum(k_var, 0.0))
+    dist2 = tl.sum(diff * diff, axis=1)
+    k_rad = tl.sqrt(tl.max(dist2, axis=0)) * 1.002 + 1.0e-4
+
+    out_m = phys * stride_mb + h * stride_mh + offs_d * stride_md
+    tl.store(K_CENTER + out_m, k_center.to(K_CENTER.dtype.element_ty))
+    tl.store(K_HALFW + out_m, k_halfw.to(K_HALFW.dtype.element_ty))
+    tl.store(K_MEAN + out_m, k_mean.to(K_MEAN.dtype.element_ty))
+    tl.store(K_STD + out_m, k_std.to(K_STD.dtype.element_ty))
+    tl.store(K_RADIUS + phys * stride_rb + h, k_rad)
+
+
+def refresh_paged_metadata(
+    k_cache: torch.Tensor,
+    phys_blocks: torch.Tensor,
+    k_center: torch.Tensor,
+    k_halfw: torch.Tensor,
+    k_mean: torch.Tensor,
+    k_std: torch.Tensor,
+    k_radius: torch.Tensor,
+) -> None:
+    """Update Box + Gaussian + Sphere metadata for completed physical KV pages in ONE kernel launch."""
+    if phys_blocks.numel() == 0:
+        return
+    _, page_size, n_kv_heads, head_dim = k_cache.shape
+    grid = (phys_blocks.numel(), n_kv_heads)
+    _paged_metadata_refresh_kernel[grid](
+        k_cache,
+        phys_blocks.contiguous(),
+        k_center,
+        k_halfw,
+        k_mean,
+        k_std,
+        k_radius,
+        k_cache.stride(0),
+        k_cache.stride(1),
+        k_cache.stride(2),
+        k_cache.stride(3),
+        k_center.stride(0),
+        k_center.stride(1),
+        k_center.stride(2),
+        k_radius.stride(0),
+        PAGE_SIZE=page_size,
+        HEAD_DIM=head_dim,
+        num_warps=4,
+    )

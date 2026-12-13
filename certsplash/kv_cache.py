@@ -17,7 +17,7 @@ from typing import Optional, Sequence
 
 import torch
 
-from .metadata import refresh_paged_metadata
+from .metadata import paged_append_and_refresh, refresh_paged_metadata
 
 DEFAULT_SLACK_PAGES = 64
 
@@ -40,6 +40,8 @@ class CertPagedKVCache:
         self.k_radius: Optional[torch.Tensor] = None
         self._seq_lens_host: list[int] = []
         self._row_base: Optional[torch.Tensor] = None
+        self.overflow_flag: Optional[torch.Tensor] = None
+        self._max_cap_t: Optional[torch.Tensor] = None
         self.workspaces: dict = {}
 
     @property
@@ -65,6 +67,28 @@ class CertPagedKVCache:
     @property
     def max_seq_len(self) -> int:
         return max(self._seq_lens_host)
+
+    @property
+    def capacity_tokens(self) -> int:
+        return self.max_pages * self.page_size
+
+    @property
+    def overflowed(self) -> bool:
+        return self.overflow_flag is not None and int(self.overflow_flag.item()) != 0
+
+    def sync_host(self, *, check_overflow: bool = True) -> tuple[int, ...]:
+        """Synchronize host mirror `_seq_lens_host` from device `seq_lens` (call after CUDA-Graph replays).
+
+        If `check_overflow=True` and any graph replay hit capacity, raises RuntimeError.
+        """
+        assert self.seq_lens is not None
+        self._seq_lens_host = [int(x) for x in self.seq_lens.tolist()]
+        if check_overflow and self.overflowed:
+            raise RuntimeError(
+                f"CertPagedKVCache overflowed capacity ({self.capacity_tokens} tokens) during CUDA-Graph replay; "
+                "preallocate a larger max_seq_len before capture."
+            )
+        return tuple(self._seq_lens_host)
 
     @property
     def live_pages(self) -> int:
@@ -93,6 +117,8 @@ class CertPagedKVCache:
         self.k_mean = torch.zeros(meta_shape, dtype=dtype, device=device)
         self.k_std = torch.zeros(meta_shape, dtype=dtype, device=device)
         self.k_radius = torch.zeros((num_blocks, heads), dtype=torch.float32, device=device)
+        self.overflow_flag = torch.zeros((1,), dtype=torch.int32, device=device)
+        self._max_cap_t = torch.tensor(max_pages * ps, dtype=torch.int32, device=device)
 
     def _grow(self, needed_pages: int) -> None:
         old_pages = self.max_pages
@@ -162,33 +188,42 @@ class CertPagedKVCache:
             self.k_center, self.k_halfw, self.k_mean, self.k_std, self.k_radius,
         )
 
-    def append(self, k_new: torch.Tensor, v_new: torch.Tensor) -> None:
-        """Append 1 token per batch item ([B, H_kv, 1, D]) and refresh newly completed pages only."""
+    def append(self, k_new: torch.Tensor, v_new: torch.Tensor, *, update_metadata: bool = True) -> None:
+        """Append 1 token per batch item ([B, H_kv, 1, D]) with zero host-device sync.
+
+        When capacity is preallocated via `max_seq_len`, this method performs no host syncs
+        or dynamic allocations and is fully CUDA-Graph capturable. If CUDA-Graph replays push
+        any sequence past `capacity_tokens`, writes are dropped cleanly, `seq_lens` is clamped,
+        and `overflow_flag` is set to 1 (checked by `sync_host()`).
+        """
         assert self.kv is not None
-        needed = (self.max_seq_len + 1 + self.page_size - 1) // self.page_size
-        if needed > self.max_pages:
-            self._grow(needed)
-        ps = self.page_size
-        lens = self.seq_lens.to(torch.int64)
-        page_idx = lens // ps
-        tok_idx = lens % ps
-        phys = self._row_base + page_idx
-        slots = phys * ps + tok_idx
+        capturing = k_new.is_cuda and torch.cuda.is_current_stream_capturing()
+        if not capturing:
+            needed = (self.max_seq_len + 1 + self.page_size - 1) // self.page_size
+            if needed > self.max_pages:
+                self._grow(needed)
 
-        heads, dim = self.num_kv_heads, self.head_dim
-        self.kv[0].view(-1, heads, dim).index_copy_(0, slots, k_new[:, :, 0])
-        self.kv[1].view(-1, heads, dim).index_copy_(0, slots, v_new[:, :, 0])
-
-        # Only refresh metadata when a page just became full (tok_idx == ps - 1)!
-        completed = phys[tok_idx == (ps - 1)].to(torch.int32)
-        if completed.numel() > 0:
-            refresh_paged_metadata(
-                self.k_cache, completed,
-                self.k_center, self.k_halfw, self.k_mean, self.k_std, self.k_radius,
-            )
-
-        self.seq_lens += 1
-        self._seq_lens_host = [n + 1 for n in self._seq_lens_host]
+        max_cap_tokens = self.max_pages * self.page_size
+        paged_append_and_refresh(
+            k_new,
+            v_new,
+            self.k_cache,
+            self.v_cache,
+            self.block_table,
+            self.seq_lens,
+            self.overflow_flag,
+            self.k_center,
+            self.k_halfw,
+            self.k_mean,
+            self.k_std,
+            self.k_radius,
+            max_cap_tokens,
+            update_metadata=update_metadata,
+        )
+        # Clamp seq_lens at capacity so overflowed graph replays never exceed allocated pages
+        torch.minimum(self.seq_lens + 1, self._max_cap_t, out=self.seq_lens)
+        if not capturing:
+            self._seq_lens_host = [min(n + 1, max_cap_tokens) for n in self._seq_lens_host]
 
     def dense(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Materialize dense [B, H_kv, max_seq_len, D] K and V (for tests/oracles only)."""

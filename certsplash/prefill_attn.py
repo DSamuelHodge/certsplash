@@ -182,6 +182,7 @@ def _cert_prefill_tau_and_mask_kernel(
     K_RADIUS,
     TAUS,
     BMASK,
+    PRUNE_COUNTS,
     VARLEN,
     ALIBI_SLOPES,
     sm_scale,
@@ -197,6 +198,7 @@ def _cert_prefill_tau_and_mask_kernel(
     IS_VARLEN: tl.constexpr,
     HAS_ALIBI: tl.constexpr,
     USE_BOUND_PRUNING: tl.constexpr,
+    TRACK_PRUNE_STATS: tl.constexpr,
     IEEE_FP32: tl.constexpr,
     stride_qb,
     stride_qh,
@@ -214,6 +216,9 @@ def _cert_prefill_tau_and_mask_kernel(
     stride_bmb,
     stride_bmh,
     stride_bmm,
+    stride_pcb,
+    stride_pch,
+    stride_pcm,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -282,6 +287,8 @@ def _cert_prefill_tau_and_mask_kernel(
     tau_prune_lo = tl.full((BLOCK_M,), -1.0e9, dtype=tl.float32)
     h0 = tl.zeros((BLOCK_M,), dtype=tl.uint64)
     h1 = tl.zeros((BLOCK_M,), dtype=tl.uint64)
+    pass1_pruned_blks = 0
+    pass1_total_blks = 0
 
     for chunk_idx in range(total_int32 - 1, -1, -1):
         base_blk = chunk_idx * 32
@@ -319,6 +326,10 @@ def _cert_prefill_tau_and_mask_kernel(
                 else:
                     sub_cand_mask = -1
                     n_cand = n_in_sub
+
+                if TRACK_PRUNE_STATS:
+                    pass1_total_blks += n_in_sub
+                    pass1_pruned_blks += n_in_sub - n_cand
 
                 for k_i in range(n_cand):
                     if USE_BOUND_PRUNING and (not is_first_sub):
@@ -378,6 +389,11 @@ def _cert_prefill_tau_and_mask_kernel(
 
     for chunk_idx in range(total_int32, N_INT32s):
         tl.store(bmask_base + chunk_idx, 0)
+
+    if TRACK_PRUNE_STATS:
+        pc_base = PRUNE_COUNTS + off_z * stride_pcb + off_h * stride_pch + start_m * stride_pcm
+        tl.store(pc_base, pass1_pruned_blks)
+        tl.store(pc_base + 1, pass1_total_blks)
 
     # =========================================================================
     # IN-REGISTER REFINED HISTOGRAM SOLVE -> Provable t_lo <= tau*, sharp t_init
@@ -965,6 +981,7 @@ class _CertSplashAttentionFn(torch.autograd.Function):
         niter: int,
         use_bound_pruning: bool,
         k_meta: Optional[BlockKeyMetadata],
+        stats_out: Optional[dict],
     ):
         assert q.ndim == 4 and k.ndim == 4 and v.ndim == 4
         B, N_H, N_CTX, H_DIM = q.shape
@@ -1005,6 +1022,12 @@ class _CertSplashAttentionFn(torch.autograd.Function):
 
         taus = torch.empty((B, N_H, N_CTX), device=q.device, dtype=torch.float32)
         bmask = torch.zeros((B, N_H, m_blocks, n_int32s), device=q.device, dtype=torch.int32)
+        track_stats = stats_out is not None
+        prune_counts = (
+            torch.zeros((B, N_H, m_blocks, 2), device=q.device, dtype=torch.int32)
+            if track_stats
+            else bmask
+        )
         ieee_fp32 = (q.dtype == torch.float32) and (not torch.backends.cuda.matmul.allow_tf32)
 
         grid_m = (m_blocks, N_H, B)
@@ -1017,6 +1040,7 @@ class _CertSplashAttentionFn(torch.autograd.Function):
             krad,
             taus,
             bmask,
+            prune_counts,
             varlen if is_varlen else q,
             alibi_slopes if has_alibi else q,
             sm_scale,
@@ -1032,6 +1056,7 @@ class _CertSplashAttentionFn(torch.autograd.Function):
             IS_VARLEN=is_varlen,
             HAS_ALIBI=has_alibi,
             USE_BOUND_PRUNING=do_prune,
+            TRACK_PRUNE_STATS=track_stats,
             IEEE_FP32=ieee_fp32,
             stride_qb=q.stride(0),
             stride_qh=q.stride(1),
@@ -1049,11 +1074,25 @@ class _CertSplashAttentionFn(torch.autograd.Function):
             stride_bmb=bmask.stride(0),
             stride_bmh=bmask.stride(1),
             stride_bmm=bmask.stride(2),
+            stride_pcb=prune_counts.stride(0) if track_stats else 0,
+            stride_pch=prune_counts.stride(1) if track_stats else 0,
+            stride_pcm=prune_counts.stride(2) if track_stats else 0,
             BLOCK_M=BLOCK_M,
             BLOCK_N=BLOCK_N,
             num_warps=4,
             num_stages=3,
         )
+
+        if track_stats:
+            pass1_pruned = int(prune_counts[..., 0].sum().item())
+            pass1_total = int(prune_counts[..., 1].sum().item())
+            bits = torch.arange(32, device=bmask.device, dtype=torch.int64)
+            bmask_active = int((((bmask.to(torch.int64).unsqueeze(-1) >> bits) & 1).sum()).item())
+            stats_out["pass1_pruned_blocks"] = pass1_pruned
+            stats_out["pass1_total_blocks"] = pass1_total
+            stats_out["pass1_pruned_frac"] = pass1_pruned / max(pass1_total, 1)
+            stats_out["bmask_active_blocks"] = bmask_active
+            stats_out["bmask_pruned_frac"] = 1.0 - (bmask_active / max(pass1_total, 1))
 
         need_backward = any(ctx.needs_input_grad[:3])
         out = torch.zeros_like(q) if is_varlen else torch.empty_like(q)
@@ -1270,7 +1309,7 @@ class _CertSplashAttentionFn(torch.autograd.Function):
             num_stages=3,
         )
 
-        return dq, dk, dv, None, None, None, None, None, None, None
+        return dq, dk, dv, None, None, None, None, None, None, None, None
 
 
 def certsplash_attn(
@@ -1284,7 +1323,8 @@ def certsplash_attn(
     niter: int = 2,
     use_bound_pruning: bool = False,
     k_meta: Optional[BlockKeyMetadata] = None,
-) -> torch.Tensor:
+    return_stats: bool = False,
+):
     """CertSplash v0.4 unified adaptive sparse flash attention (forward & backward).
 
     Note: `use_bound_pruning` defaults to False so real post-RoPE LLMs pay zero metadata
@@ -1295,7 +1335,11 @@ def certsplash_attn(
         niter = max(niter, 3)
     elif alpha not in (1.5,) and abs(alpha - 4.0 / 3.0) > 1e-9:
         niter = max(niter, 3)
-    return _CertSplashAttentionFn.apply(
+    stats_out = {} if return_stats else None
+    out = _CertSplashAttentionFn.apply(
         q, k, v, float(alpha), bool(is_causal), varlen, alibi_slopes,
-        int(niter), bool(use_bound_pruning), k_meta,
+        int(niter), bool(use_bound_pruning), k_meta, stats_out,
     )
+    if return_stats:
+        return out, stats_out
+    return out

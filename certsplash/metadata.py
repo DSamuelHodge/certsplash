@@ -256,3 +256,163 @@ def refresh_paged_metadata(
         HEAD_DIM=head_dim,
         num_warps=4,
     )
+
+
+@triton.jit
+def _paged_append_and_refresh_kernel(
+    K_NEW,
+    V_NEW,
+    K_CACHE,
+    V_CACHE,
+    BLOCK_TABLE,
+    SEQ_LENS,
+    OVERFLOW_FLAG,
+    K_CENTER,
+    K_HALFW,
+    K_MEAN,
+    K_STD,
+    K_RADIUS,
+    max_cap_tokens,
+    stride_knb,
+    stride_knh,
+    stride_vnb,
+    stride_vnh,
+    stride_kb,
+    stride_kt,
+    stride_kh,
+    stride_kd,
+    stride_vb,
+    stride_vt,
+    stride_vh,
+    stride_vd,
+    stride_btb,
+    stride_mb,
+    stride_mh,
+    stride_md,
+    stride_rb,
+    PAGE_SIZE: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    UPDATE_METADATA: tl.constexpr,
+):
+    """Zero-sync fixed-grid (B, H_kv) fused append + overflow guard + conditional metadata refresh.
+
+    If `seq_lens[b] >= max_cap_tokens`, drops the write safely and sets `OVERFLOW_FLAG[0] = 1`.
+    Otherwise writes (k_new, v_new) into the paged KV cache and, when `tok_idx == PAGE_SIZE - 1`,
+    refreshes that completed page's Box/Gaussian/Sphere metadata in the same CTA.
+    """
+    b = tl.program_id(0)
+    h = tl.program_id(1)
+    cur_len = tl.load(SEQ_LENS + b).to(tl.int32)
+    if cur_len >= max_cap_tokens:
+        if h == 0:
+            tl.store(OVERFLOW_FLAG, 1)
+        return
+
+    page_idx = cur_len // PAGE_SIZE
+    tok_idx = cur_len - page_idx * PAGE_SIZE
+    phys = tl.load(BLOCK_TABLE + b * stride_btb + page_idx).to(tl.int64)
+
+    offs_d = tl.arange(0, HEAD_DIM)
+    k_val = tl.load(K_NEW + b * stride_knb + h * stride_knh + offs_d)
+    v_val = tl.load(V_NEW + b * stride_vnb + h * stride_vnh + offs_d)
+    tl.store(
+        K_CACHE + phys * stride_kb + tok_idx * stride_kt + h * stride_kh + offs_d * stride_kd,
+        k_val,
+    )
+    tl.store(
+        V_CACHE + phys * stride_vb + tok_idx * stride_vt + h * stride_vh + offs_d * stride_vd,
+        v_val,
+    )
+
+    if UPDATE_METADATA and (tok_idx == (PAGE_SIZE - 1)):
+        offs_t = tl.arange(0, PAGE_SIZE)
+        k_ptrs = (
+            K_CACHE
+            + phys * stride_kb
+            + offs_t[:, None] * stride_kt
+            + h * stride_kh
+            + offs_d[None, :] * stride_kd
+        )
+        k = tl.load(k_ptrs).to(tl.float32)
+
+        k_min = tl.min(k, axis=0)
+        k_max = tl.max(k, axis=0)
+        k_center = 0.5 * (k_min + k_max)
+        k_halfw = 0.5 * (k_max - k_min) * 1.002 + 1.0e-4
+
+        k_mean = tl.sum(k, axis=0) / PAGE_SIZE
+        diff = k - k_mean[None, :]
+        k_var = tl.sum(diff * diff, axis=0) / PAGE_SIZE
+        k_std = tl.sqrt(tl.maximum(k_var, 0.0))
+        dist2 = tl.sum(diff * diff, axis=1)
+        k_rad = tl.sqrt(tl.max(dist2, axis=0)) * 1.002 + 1.0e-4
+
+        out_m = phys * stride_mb + h * stride_mh + offs_d * stride_md
+        tl.store(K_CENTER + out_m, k_center.to(K_CENTER.dtype.element_ty))
+        tl.store(K_HALFW + out_m, k_halfw.to(K_HALFW.dtype.element_ty))
+        tl.store(K_MEAN + out_m, k_mean.to(K_MEAN.dtype.element_ty))
+        tl.store(K_STD + out_m, k_std.to(K_STD.dtype.element_ty))
+        tl.store(K_RADIUS + phys * stride_rb + h, k_rad)
+
+
+def paged_append_and_refresh(
+    k_new: torch.Tensor,
+    v_new: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    overflow_flag: torch.Tensor,
+    k_center: torch.Tensor,
+    k_halfw: torch.Tensor,
+    k_mean: torch.Tensor,
+    k_std: torch.Tensor,
+    k_radius: torch.Tensor,
+    max_cap_tokens: int,
+    *,
+    update_metadata: bool = True,
+) -> None:
+    """Zero-sync, overflow-safe, CUDA-Graphable fused append + conditional metadata refresh."""
+    batch, n_kv_heads, _, head_dim = k_new.shape
+    if batch == 0:
+        return
+    k3 = k_new[:, :, 0, :].contiguous()
+    v3 = v_new[:, :, 0, :].contiguous()
+    page_size = k_cache.shape[1]
+    grid = (batch, n_kv_heads)
+    _paged_append_and_refresh_kernel[grid](
+        k3,
+        v3,
+        k_cache,
+        v_cache,
+        block_table,
+        seq_lens,
+        overflow_flag,
+        k_center,
+        k_halfw,
+        k_mean,
+        k_std,
+        k_radius,
+        int(max_cap_tokens),
+        k3.stride(0),
+        k3.stride(1),
+        v3.stride(0),
+        v3.stride(1),
+        k_cache.stride(0),
+        k_cache.stride(1),
+        k_cache.stride(2),
+        k_cache.stride(3),
+        v_cache.stride(0),
+        v_cache.stride(1),
+        v_cache.stride(2),
+        v_cache.stride(3),
+        block_table.stride(0),
+        k_center.stride(0),
+        k_center.stride(1),
+        k_center.stride(2),
+        k_radius.stride(0),
+        PAGE_SIZE=page_size,
+        HEAD_DIM=head_dim,
+        UPDATE_METADATA=bool(update_metadata),
+        num_warps=4,
+    )

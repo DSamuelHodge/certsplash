@@ -27,6 +27,7 @@ def certsplash_attn(
     niter: int = 2,
     use_bound_pruning: bool = False,
     k_meta=None,
+    return_stats: bool = False,
 ):
     from .prefill_attn import certsplash_attn as _impl
 
@@ -41,6 +42,7 @@ def certsplash_attn(
         niter=niter,
         use_bound_pruning=use_bound_pruning,
         k_meta=k_meta,
+        return_stats=return_stats,
     )
 
 
@@ -76,6 +78,12 @@ def certsplash_decode(*args, **kwargs):
     return _impl(*args, **kwargs)
 
 
+def select_decode_pages(*args, **kwargs):
+    from .decode_attn import select_decode_pages as _impl
+
+    return _impl(*args, **kwargs)
+
+
 __all__ = [
     "__version__",
     "certsplash_attn",
@@ -85,4 +93,5 @@ __all__ = [
     "cert_sparsemax",
     "CertPagedKVCache",
     "certsplash_decode",
+    "select_decode_pages",
 ]

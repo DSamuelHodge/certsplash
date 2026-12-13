@@ -183,13 +183,18 @@ def _per_head_sram_decode_fast_kernel(
 
     scale_z: tl.constexpr = (ALPHA - 1.0) * sm_scale
     seq_len = tl.load(SEQ_LENS + req).to(tl.int32)
+    offs_d = tl.arange(0, HEAD_DIM)
+    if seq_len <= 0:
+        tl.store(TAUS_OUT + req * stride_tb + head, -float("inf"))
+        tl.store(OUT + req * stride_ob + head * stride_oh + offs_d, tl.zeros((HEAD_DIM,), dtype=tl.float32).to(OUT.dtype.element_ty))
+        return
+
     tail_page = (seq_len - 1) // PAGE_SIZE
     q_pos = seq_len - 1
 
     n_hist_sel = tl.load(N_SEL_PAGES + req * N_HEADS + head).to(tl.int32)
     total_sel = n_hist_sel + (1 if APPEND_TAIL else 0)
 
-    offs_d = tl.arange(0, HEAD_DIM)
     offs_p = tl.arange(0, PAGE_SIZE)
     q = tl.load(Q + req * stride_qb + head * stride_qh + offs_d).to(tl.float32) * scale_z
 
@@ -200,15 +205,19 @@ def _per_head_sram_decode_fast_kernel(
     sel_base = SEL_PAGES + req * stride_selb + head * stride_selh
     sc_base = SCORES_SCRATCH + req * stride_scb + head * stride_sch
 
-    # STAGE 1: Single pass over selected K pages (4 pages = 64 tokens per load tile if possible, or 1 page)
+    # STAGE 1: Single pass over selected K pages (guarding against tail duplication on short batch items)
     valid_count = 0
     for slot in range(total_sel):
         if APPEND_TAIL and (slot == n_hist_sel):
             logical = tail_page
+            live = seq_len > 0
         else:
             logical = tl.load(sel_base + slot).to(tl.int32)
+            if APPEND_TAIL:
+                live = (logical >= 0) & (logical < tail_page)
+            else:
+                live = logical >= 0
 
-        live = logical >= 0
         pos = logical * PAGE_SIZE + offs_p
         tok_valid = live & (pos < seq_len)
         valid_count += tl.sum(tok_valid.to(tl.int32), axis=0)
@@ -225,28 +234,36 @@ def _per_head_sram_decode_fast_kernel(
         s = tl.sum(q[None, :] * k, axis=1)
         if HAS_ALIBI:
             s = s + slope_z * (pos - q_pos).to(tl.float32)
-        s = tl.where(tok_valid, s, -1.0e9)
+        s = tl.where(tok_valid, s, -float("inf"))
         tl.store(sc_base + slot * PAGE_SIZE + offs_p, s)
 
     # STAGE 2: Load ALL selected scores into registers ONCE -> solve exact tau 100% in registers!
     offs_all = tl.arange(0, MAX_TOK)
     in_sel_tok = offs_all < (total_sel * PAGE_SIZE)
-    s_all = tl.load(sc_base + offs_all, mask=in_sel_tok, other=-1.0e9)
+    s_all = tl.load(sc_base + offs_all, mask=in_sel_tok, other=-float("inf"))
 
     mval = tl.max(s_all, axis=0)
+    if (valid_count <= 0) | (mval <= -1.0e30):
+        tl.store(TAUS_OUT + req * stride_tb + head, -float("inf"))
+        tl.store(OUT + req * stride_ob + head * stride_oh + offs_d, tl.zeros((HEAD_DIM,), dtype=tl.float32).to(OUT.dtype.element_ty))
+        return
+
     t_lo = mval - 1.0
     t_hi = mval - tl.exp2((1.0 - ALPHA) * tl.log2(tl.maximum(valid_count.to(tl.float32), 1.0)))
     t = 0.5 * (t_lo + t_hi)
 
-    # 6 safeguarded Halley steps 100% in registers (< 1 microsecond total -> exact to 1e-7!)
-    for _ in tl.static_range(6):
-        act = s_all > t
-        dx = tl.where(act, s_all - t, 0.0)
-        m0, m1, m2 = _entmax_moments(dx, act, ALPHA)
-        a0 = tl.sum(m0, axis=0)
-        a1 = tl.sum(m1, axis=0)
-        a2 = tl.sum(m2, axis=0)
-        t, t_lo, t_hi = safeguarded_halley_step(t, t_lo, t_hi, a0, a1, a2, ALPHA)
+    # Early-exit safeguarded Halley (up to 12 steps in registers; exits in 2-3 on peaked heads!)
+    done = tl.full((), 0, dtype=tl.int32)
+    for _ in range(12):
+        if done == 0:
+            act = s_all > t
+            dx = tl.where(act, s_all - t, 0.0)
+            m0, m1, m2 = _entmax_moments(dx, act, ALPHA)
+            a0 = tl.sum(m0, axis=0)
+            a1 = tl.sum(m1, axis=0)
+            a2 = tl.sum(m2, axis=0)
+            t, t_lo, t_hi = safeguarded_halley_step(t, t_lo, t_hi, a0, a1, a2, ALPHA)
+            done = tl.where((tl.abs(a0 - 1.0) <= 1.0e-6) | ((t_hi - t_lo) <= 1.0e-6), 1, 0)
 
     tl.store(TAUS_OUT + req * stride_tb + head, t)
 
@@ -323,13 +340,18 @@ def _per_head_sram_decode_streaming_kernel(
 
     scale_z: tl.constexpr = (ALPHA - 1.0) * sm_scale
     seq_len = tl.load(SEQ_LENS + req).to(tl.int32)
+    offs_d = tl.arange(0, HEAD_DIM)
+    if seq_len <= 0:
+        tl.store(TAUS_OUT + req * stride_tb + head, -float("inf"))
+        tl.store(OUT + req * stride_ob + head * stride_oh + offs_d, tl.zeros((HEAD_DIM,), dtype=tl.float32).to(OUT.dtype.element_ty))
+        return
+
     tail_page = (seq_len - 1) // PAGE_SIZE
     q_pos = seq_len - 1
 
     n_hist_sel = tl.load(N_SEL_PAGES + req * N_HEADS + head).to(tl.int32)
     total_sel = n_hist_sel + (1 if APPEND_TAIL else 0)
 
-    offs_d = tl.arange(0, HEAD_DIM)
     offs_p = tl.arange(0, PAGE_SIZE)
     q = tl.load(Q + req * stride_qb + head * stride_qh + offs_d).to(tl.float32) * scale_z
 
@@ -340,14 +362,18 @@ def _per_head_sram_decode_streaming_kernel(
     sel_base = SEL_PAGES + req * stride_selb + head * stride_selh
     sc_base = SCORES_SCRATCH + req * stride_scb + head * stride_sch
 
-    mval = -1.0e9
+    mval = -float("inf")
     valid_count = 0
     for slot in range(total_sel):
         if APPEND_TAIL and (slot == n_hist_sel):
             logical = tail_page
+            live = seq_len > 0
         else:
             logical = tl.load(sel_base + slot).to(tl.int32)
-        live = logical >= 0
+            if APPEND_TAIL:
+                live = (logical >= 0) & (logical < tail_page)
+            else:
+                live = logical >= 0
         pos = logical * PAGE_SIZE + offs_p
         tok_valid = live & (pos < seq_len)
         valid_count += tl.sum(tok_valid.to(tl.int32), axis=0)
@@ -364,9 +390,14 @@ def _per_head_sram_decode_streaming_kernel(
         s = tl.sum(q[None, :] * k, axis=1)
         if HAS_ALIBI:
             s = s + slope_z * (pos - q_pos).to(tl.float32)
-        s = tl.where(tok_valid, s, -1.0e9)
+        s = tl.where(tok_valid, s, -float("inf"))
         tl.store(sc_base + slot * PAGE_SIZE + offs_p, s)
         mval = tl.maximum(mval, tl.max(s, axis=0))
+
+    if (valid_count <= 0) | (mval <= -1.0e30):
+        tl.store(TAUS_OUT + req * stride_tb + head, -float("inf"))
+        tl.store(OUT + req * stride_ob + head * stride_oh + offs_d, tl.zeros((HEAD_DIM,), dtype=tl.float32).to(OUT.dtype.element_ty))
+        return
 
     t_lo = mval - 1.0
     t_hi = mval - tl.exp2((1.0 - ALPHA) * tl.log2(tl.maximum(valid_count.to(tl.float32), 1.0)))
@@ -375,19 +406,22 @@ def _per_head_sram_decode_streaming_kernel(
     CHUNK: tl.constexpr = 256
     offs_c = tl.arange(0, CHUNK)
     total_tok = total_sel * PAGE_SIZE
-    for _ in tl.static_range(6):
-        a0, a1, a2 = 0.0, 0.0, 0.0
-        for st in range(0, total_tok, CHUNK):
-            idx = st + offs_c
-            m = idx < total_tok
-            s = tl.load(sc_base + idx, mask=m, other=-1.0e9)
-            act = m & (s > t)
-            dx = tl.where(act, s - t, 0.0)
-            m0, m1, m2 = _entmax_moments(dx, act, ALPHA)
-            a0 += tl.sum(m0, axis=0)
-            a1 += tl.sum(m1, axis=0)
-            a2 += tl.sum(m2, axis=0)
-        t, t_lo, t_hi = safeguarded_halley_step(t, t_lo, t_hi, a0, a1, a2, ALPHA)
+    done = tl.full((), 0, dtype=tl.int32)
+    for _ in range(12):
+        if done == 0:
+            a0, a1, a2 = 0.0, 0.0, 0.0
+            for st in range(0, total_tok, CHUNK):
+                idx = st + offs_c
+                m = idx < total_tok
+                s = tl.load(sc_base + idx, mask=m, other=-float("inf"))
+                act = m & (s > t)
+                dx = tl.where(act, s - t, 0.0)
+                m0, m1, m2 = _entmax_moments(dx, act, ALPHA)
+                a0 += tl.sum(m0, axis=0)
+                a1 += tl.sum(m1, axis=0)
+                a2 += tl.sum(m2, axis=0)
+            t, t_lo, t_hi = safeguarded_halley_step(t, t_lo, t_hi, a0, a1, a2, ALPHA)
+            done = tl.where((tl.abs(a0 - 1.0) <= 1.0e-6) | ((t_hi - t_lo) <= 1.0e-6), 1, 0)
 
     tl.store(TAUS_OUT + req * stride_tb + head, t)
 
@@ -481,6 +515,9 @@ def _per_head_cert_repair_kernel(
     kv_head = head // (N_HEADS // N_KV_HEADS)
     scale_z: tl.constexpr = (ALPHA - 1.0) * sm_scale
     seq_len = tl.load(SEQ_LENS + req).to(tl.int32)
+    if seq_len <= 0:
+        tl.store(REPAIRED_PAGES_OUT + req * stride_tb + head, 0)
+        return
     tail_page = (seq_len - 1) // PAGE_SIZE
     q_pos = seq_len - 1
 
@@ -514,7 +551,7 @@ def _per_head_cert_repair_kernel(
     if HAS_ALIBI:
         slope_z = tl.load(SLOPES + head).to(tl.float32) * (ALPHA - 1.0)
 
-    mval = -1.0e9
+    mval = -float("inf")
     valid_count = 0
     for slot in range(total_sel):
         logical = tl.load(rp_base + slot).to(tl.int32)
@@ -533,9 +570,14 @@ def _per_head_cert_repair_kernel(
         s = tl.sum(q[None, :] * k, axis=1)
         if HAS_ALIBI:
             s = s + slope_z * (pos - q_pos).to(tl.float32)
-        s = tl.where(tok_valid, s, -1.0e9)
+        s = tl.where(tok_valid, s, -float("inf"))
         tl.store(sc_base + slot * PAGE_SIZE + offs_p, s)
         mval = tl.maximum(mval, tl.max(s, axis=0))
+
+    if (valid_count <= 0) | (mval <= -1.0e30):
+        tl.store(TAUS + req * stride_tb + head, -float("inf"))
+        tl.store(OUT + req * stride_ob + head * stride_oh + offs_d, tl.zeros((HEAD_DIM,), dtype=tl.float32).to(OUT.dtype.element_ty))
+        return
 
     # Step 3: Exact safeguarded Halley starting from provable lower bound tau_c!
     t_lo = tl.maximum(mval - 1.0, tau_c)
@@ -546,19 +588,22 @@ def _per_head_cert_repair_kernel(
     CHUNK: tl.constexpr = 256
     offs_c = tl.arange(0, CHUNK)
     total_tok = total_sel * PAGE_SIZE
-    for _ in tl.static_range(6):
-        a0, a1, a2 = 0.0, 0.0, 0.0
-        for st in range(0, total_tok, CHUNK):
-            idx = st + offs_c
-            m = idx < total_tok
-            s_c = tl.load(sc_base + idx, mask=m, other=-1.0e9)
-            act_c = m & (s_c > t)
-            dx_c = tl.where(act_c, s_c - t, 0.0)
-            m0, m1, m2 = _entmax_moments(dx_c, act_c, ALPHA)
-            a0 += tl.sum(m0, axis=0)
-            a1 += tl.sum(m1, axis=0)
-            a2 += tl.sum(m2, axis=0)
-        t, t_lo, t_hi = safeguarded_halley_step(t, t_lo, t_hi, a0, a1, a2, ALPHA)
+    done = tl.full((), 0, dtype=tl.int32)
+    for _ in range(12):
+        if done == 0:
+            a0, a1, a2 = 0.0, 0.0, 0.0
+            for st in range(0, total_tok, CHUNK):
+                idx = st + offs_c
+                m = idx < total_tok
+                s_c = tl.load(sc_base + idx, mask=m, other=-float("inf"))
+                act_c = m & (s_c > t)
+                dx_c = tl.where(act_c, s_c - t, 0.0)
+                m0, m1, m2 = _entmax_moments(dx_c, act_c, ALPHA)
+                a0 += tl.sum(m0, axis=0)
+                a1 += tl.sum(m1, axis=0)
+                a2 += tl.sum(m2, axis=0)
+            t, t_lo, t_hi = safeguarded_halley_step(t, t_lo, t_hi, a0, a1, a2, ALPHA)
+            done = tl.where((tl.abs(a0 - 1.0) <= 1.0e-6) | ((t_hi - t_lo) <= 1.0e-6), 1, 0)
 
     tl.store(TAUS + req * stride_tb + head, t)
 
@@ -635,16 +680,14 @@ def _splitk_exact_k_scan_kernel(
     offs_d = tl.arange(0, HEAD_DIM)
     offs_p = tl.arange(0, PAGE_SIZE)
 
-    m_local = tl.full((G_PAD,), -1.0e9, dtype=tl.float32)
+    m_local = tl.full((G_PAD,), -float("inf"), dtype=tl.float32)
 
     if p_start < p_end:
-        q_raw = tl.load(
+        q_in = tl.load(
             Q + req * stride_qb + q_heads[:, None] * stride_qh + offs_d[None, :],
             mask=g_mask[:, None],
             other=0.0,
-        ).to(tl.float32)
-        q_z_f32 = q_raw * scale_z
-        q_z = q_z_f32.to(input_dtype)
+        ).to(input_dtype)
 
         slopes_z = tl.zeros((G_PAD,), dtype=tl.float32)
         if HAS_ALIBI:
@@ -666,12 +709,12 @@ def _splitk_exact_k_scan_kernel(
             )
             k = tl.load(k_ptr, mask=tok_valid[:, None], other=0.0).to(input_dtype)
             if PAGE_SIZE >= 16:
-                s = tl.dot(q_z, tl.trans(k))
+                s = tl.dot(q_in, tl.trans(k)) * scale_z
             else:
-                s = tl.sum(q_z_f32[:, None, :] * k.to(tl.float32)[None, :, :], axis=2)
+                s = tl.sum(q_in.to(tl.float32)[:, None, :] * k.to(tl.float32)[None, :, :], axis=2) * scale_z
             if HAS_ALIBI:
                 s = s + slopes_z[:, None] * (pos[None, :] - q_pos).to(tl.float32)
-            s = tl.where(tok_valid[None, :], s, -1.0e9)
+            s = tl.where(tok_valid[None, :], s, -float("inf"))
             tl.store(
                 sc_req_base + q_heads[:, None] * stride_sch + pos[None, :],
                 s,
@@ -695,6 +738,7 @@ def _splitk_exact_tau_v_kernel(
     SPLIT_MAX,
     CAND_SCORES,
     CAND_POS,
+    CAND_COUNTS,
     OUT,
     TAUS_OUT,
     stride_vb,
@@ -718,39 +762,84 @@ def _splitk_exact_tau_v_kernel(
     PAGE_SIZE: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
     MAX_CAND: tl.constexpr,
+    USE_SPLIT_MAX_LB: tl.constexpr,
 ):
     """Split-K Stage 2: 1-pass L2 active candidate filter + register Halley + support-only V gather.
 
-    Uses the exact mathematical identity tau* >= max(z) - 1 for all alpha in (1, 2]:
-      - Scans L2-resident SCORES_BUF ONCE to pack all tokens with score > max - 1.
+    SCORES_BUF holds scaled scores z = (alpha - 1) * (q . k / sqrt(d) [+ alibi]).
+    Uses the exact mathematical identity tau* >= max(z) - 1 for all alpha > 1
+    (equivalently q . k / sqrt(d) > max - 1 / (alpha - 1) in unscaled logit units),
+    optionally tightened via the provable Active-Set split-max lower bound
+    tau*(split_max) <= tau*(all tokens) when USE_SPLIT_MAX_LB=True:
+      - Scans L2-resident SCORES_BUF ONCE to pack all tokens with z > t_lo_filter.
       - When <= MAX_CAND candidates (99.99% of LLM heads), solves exact tau* 100% in
         registers and gathers ONLY the ~3-20 truly active V rows (0% approximation error!).
-      - Seamlessly falls back to exact streaming Halley if > MAX_CAND tokens are within 1 of max.
+      - Seamlessly falls back to exact streaming Halley if > MAX_CAND tokens survive the filter.
     """
     req = tl.program_id(0)
     head = tl.program_id(1)
     kv_head = head // (N_HEADS // N_KV_HEADS)
 
+    offs_d = tl.arange(0, HEAD_DIM)
     seq_len = tl.load(SEQ_LENS + req).to(tl.int32)
+    if seq_len <= 0:
+        tl.store(CAND_COUNTS + req * stride_tb + head, 0)
+        tl.store(TAUS_OUT + req * stride_tb + head, -float("inf"))
+        tl.store(OUT + req * stride_ob + head * stride_oh + offs_d, tl.zeros((HEAD_DIM,), dtype=tl.float32).to(OUT.dtype.element_ty))
+        return
+
     offs_sp = tl.arange(0, NUM_SPLITS)
     sm_vals = tl.load(SPLIT_MAX + req * stride_smb + head * stride_smh + offs_sp)
     mval = tl.max(sm_vals, axis=0)
+    if mval <= -1.0e30:
+        tl.store(CAND_COUNTS + req * stride_tb + head, 0)
+        tl.store(TAUS_OUT + req * stride_tb + head, -float("inf"))
+        tl.store(OUT + req * stride_ob + head * stride_oh + offs_d, tl.zeros((HEAD_DIM,), dtype=tl.float32).to(OUT.dtype.element_ty))
+        return
 
     t_lo_exact = mval - 1.0
     t_hi_exact = mval - tl.exp2((1.0 - ALPHA) * tl.log2(tl.maximum(seq_len.to(tl.float32), 1.0)))
+
+    # Optional provable split-max lower bound: each finite split max is a distinct real token
+    # from a disjoint split, so tau*(sm_vals) <= tau*(all tokens). Only tighten when
+    # sum([sm_vals - t]_+^beta) > 1.0001 to stay strictly below tau* under FP32 rounding.
+    t_lo_filter = t_lo_exact
+    if USE_SPLIT_MAX_LB and (NUM_SPLITS > 1):
+        sp_valid = sm_vals > -1.0e30
+        sp_cnt = tl.sum(sp_valid.to(tl.int32), axis=0)
+        sp_lo = t_lo_exact
+        sp_hi = mval - tl.exp2((1.0 - ALPHA) * tl.log2(tl.maximum(sp_cnt.to(tl.float32), 1.0)))
+        sp_t = 0.5 * (sp_lo + sp_hi)
+        sp_done = tl.full((), 0, dtype=tl.int32)
+        for _ in range(6):
+            if sp_done == 0:
+                sp_act = sp_valid & (sm_vals > sp_t)
+                sp_dx = tl.where(sp_act, sm_vals - sp_t, 0.0)
+                sm0, sm1, sm2 = _entmax_moments(sp_dx, sp_act, ALPHA)
+                sa0 = tl.sum(sm0, axis=0)
+                sa1 = tl.sum(sm1, axis=0)
+                sa2 = tl.sum(sm2, axis=0)
+                t_lo_filter = tl.where(sa0 > 1.0001, tl.maximum(t_lo_filter, sp_t), t_lo_filter)
+                # Target sum == 1.001 so even exact 1-step Newton convergence (alpha=2.0) keeps sa0 > 1.0001
+                inv_tgt: tl.constexpr = 1.0 / 1.001
+                sp_t, sp_lo, sp_hi = safeguarded_halley_step(
+                    sp_t, sp_lo, sp_hi, sa0 * inv_tgt, sa1 * inv_tgt, sa2 * inv_tgt, ALPHA
+                )
+                sp_done = tl.where((tl.abs(sa0 - 1.001) <= 1.0e-5) | ((sp_hi - sp_lo) <= 1.0e-5), 1, 0)
+        t_lo_filter = tl.minimum(t_lo_filter, t_hi_exact)
 
     sc_base = SCORES_BUF + req * stride_scb + head * stride_sch
     cs_base = CAND_SCORES + req * stride_cb + head * stride_ch
     cp_base = CAND_POS + req * stride_cb + head * stride_ch
 
-    # Single vectorized pass over L2-resident scores to pack provable candidates (s > mval - 1)
+    # Single vectorized pass over L2-resident scaled scores z to pack provable candidates (z > t_lo_filter)
     offs_c = tl.arange(0, MAX_CAND)
     n_cand = 0
     for st in range(0, seq_len, MAX_CAND):
         idx = st + offs_c
         in_b = idx < seq_len
-        s_tile = tl.load(sc_base + idx, mask=in_b, other=-1.0e9)
-        keep = in_b & (s_tile > t_lo_exact)
+        s_tile = tl.load(sc_base + idx, mask=in_b, other=-float("inf"))
+        keep = in_b & (s_tile > t_lo_filter)
         keep_i = keep.to(tl.int32)
         cnt = tl.sum(keep_i, axis=0)
         if cnt > 0:
@@ -760,25 +849,29 @@ def _splitk_exact_tau_v_kernel(
                 tl.store(cp_base + ranks, idx, mask=keep)
             n_cand += cnt
 
-    offs_d = tl.arange(0, HEAD_DIM)
+    tl.store(CAND_COUNTS + req * stride_tb + head, n_cand)
+
     acc = tl.zeros((HEAD_DIM,), dtype=tl.float32)
-    t = 0.5 * (t_lo_exact + t_hi_exact)
+    t = 0.5 * (t_lo_filter + t_hi_exact)
 
     if n_cand <= MAX_CAND:
         c_valid = offs_c < n_cand
-        cand_s = tl.load(cs_base + offs_c, mask=c_valid, other=-1.0e9)
+        cand_s = tl.load(cs_base + offs_c, mask=c_valid, other=-float("inf"))
         cand_p = tl.load(cp_base + offs_c, mask=c_valid, other=0)
 
-        t_lo = t_lo_exact
+        t_lo = t_lo_filter
         t_hi = t_hi_exact
-        for _ in tl.static_range(6):
-            act = c_valid & (cand_s > t)
-            dx = tl.where(act, cand_s - t, 0.0)
-            m0, m1, m2 = _entmax_moments(dx, act, ALPHA)
-            a0 = tl.sum(m0, axis=0)
-            a1 = tl.sum(m1, axis=0)
-            a2 = tl.sum(m2, axis=0)
-            t, t_lo, t_hi = safeguarded_halley_step(t, t_lo, t_hi, a0, a1, a2, ALPHA)
+        done = tl.full((), 0, dtype=tl.int32)
+        for _ in range(12):
+            if done == 0:
+                act = c_valid & (cand_s > t)
+                dx = tl.where(act, cand_s - t, 0.0)
+                m0, m1, m2 = _entmax_moments(dx, act, ALPHA)
+                a0 = tl.sum(m0, axis=0)
+                a1 = tl.sum(m1, axis=0)
+                a2 = tl.sum(m2, axis=0)
+                t, t_lo, t_hi = safeguarded_halley_step(t, t_lo, t_hi, a0, a1, a2, ALPHA)
+                done = tl.where((tl.abs(a0 - 1.0) <= 1.0e-6) | ((t_hi - t_lo) <= 1.0e-6), 1, 0)
 
         act_f = c_valid & (cand_s > t)
         dx_f = tl.where(act_f, cand_s - t, 0.0)
@@ -805,22 +898,25 @@ def _splitk_exact_tau_v_kernel(
             ).to(tl.float32)
             acc += p_i * v_row
     else:
-        # Exact streaming fallback for flat/uniform logits (> MAX_CAND tokens within 1 of max)
-        t_lo = t_lo_exact
+        # Exact streaming fallback for flat/uniform logits (> MAX_CAND tokens survive the filter)
+        t_lo = t_lo_filter
         t_hi = t_hi_exact
-        for _ in tl.static_range(6):
-            a0, a1, a2 = 0.0, 0.0, 0.0
-            for st in range(0, seq_len, MAX_CAND):
-                idx_s = st + offs_c
-                in_s = idx_s < seq_len
-                s_s = tl.load(sc_base + idx_s, mask=in_s, other=-1.0e9)
-                act_s = in_s & (s_s > t)
-                dx_s = tl.where(act_s, s_s - t, 0.0)
-                m0, m1, m2 = _entmax_moments(dx_s, act_s, ALPHA)
-                a0 += tl.sum(m0, axis=0)
-                a1 += tl.sum(m1, axis=0)
-                a2 += tl.sum(m2, axis=0)
-            t, t_lo, t_hi = safeguarded_halley_step(t, t_lo, t_hi, a0, a1, a2, ALPHA)
+        done = tl.full((), 0, dtype=tl.int32)
+        for _ in range(12):
+            if done == 0:
+                a0, a1, a2 = 0.0, 0.0, 0.0
+                for st in range(0, seq_len, MAX_CAND):
+                    idx_s = st + offs_c
+                    in_s = idx_s < seq_len
+                    s_s = tl.load(sc_base + idx_s, mask=in_s, other=-float("inf"))
+                    act_s = in_s & (s_s > t)
+                    dx_s = tl.where(act_s, s_s - t, 0.0)
+                    m0, m1, m2 = _entmax_moments(dx_s, act_s, ALPHA)
+                    a0 += tl.sum(m0, axis=0)
+                    a1 += tl.sum(m1, axis=0)
+                    a2 += tl.sum(m2, axis=0)
+                t, t_lo, t_hi = safeguarded_halley_step(t, t_lo, t_hi, a0, a1, a2, ALPHA)
+                done = tl.where((tl.abs(a0 - 1.0) <= 1.0e-6) | ((t_hi - t_lo) <= 1.0e-6), 1, 0)
 
         offs_p = tl.arange(0, PAGE_SIZE)
         n_pages_req = tl.cdiv(seq_len, PAGE_SIZE)
@@ -828,7 +924,7 @@ def _splitk_exact_tau_v_kernel(
         for pg in range(n_pages_req):
             pos_pg = pg * PAGE_SIZE + offs_p
             in_pg = pos_pg < seq_len
-            s_pg = tl.load(sc_base + pos_pg, mask=in_pg, other=-1.0e9)
+            s_pg = tl.load(sc_base + pos_pg, mask=in_pg, other=-float("inf"))
             act_pg = in_pg & (s_pg > t)
             if tl.sum(act_pg.to(tl.int32), axis=0) > 0:
                 dx_pg = tl.where(act_pg, s_pg - t, 0.0)
@@ -847,6 +943,34 @@ def _splitk_exact_tau_v_kernel(
 
     tl.store(TAUS_OUT + req * stride_tb + head, t)
     tl.store(OUT + req * stride_ob + head * stride_oh + offs_d, acc.to(OUT.dtype.element_ty))
+
+
+def select_decode_pages(
+    page_ub: torch.Tensor,
+    seq_lens: torch.Tensor,
+    page_size: int,
+    topk_pages: int,
+    *,
+    out_vals: Optional[torch.Tensor] = None,
+    out_idx: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select up to `topk_pages - 1` distinct historical pages per (batch, head).
+
+    Never returns `tail_page`, out-of-range pages, or duplicates; invalid/sentinel slots
+    (for short sequences in heterogeneous batches or seq_len == 0) are masked to `-1`.
+    Works on CPU or CUDA with zero host-device synchronization.
+    """
+    k_hist = topk_pages - 1
+    if out_vals is not None and out_idx is not None:
+        torch.topk(page_ub, k=k_hist, dim=-1, largest=True, sorted=True, out=(out_vals, out_idx))
+        top_vals, top_idx = out_vals, out_idx
+    else:
+        top_vals, top_idx = torch.topk(page_ub, k=k_hist, dim=-1, largest=True, sorted=True)
+
+    tail_page = torch.div(seq_lens - 1, page_size, rounding_mode="floor").to(top_idx.dtype)
+    valid_hist = (seq_lens[:, None, None] > 0) & (top_idx < tail_page[:, None, None]) & torch.isfinite(top_vals)
+    top_idx.masked_fill_(~valid_hist, -1)
+    return top_vals, top_idx
 
 
 class _DecodeWorkspace:
@@ -873,6 +997,7 @@ class _DecodeWorkspace:
                 "split_max": torch.empty((batch, n_heads, 64), device=device, dtype=torch.float32),
                 "cand_scores": torch.empty((batch, n_heads, 1024), device=device, dtype=torch.float32),
                 "cand_pos": torch.empty((batch, n_heads, 1024), device=device, dtype=torch.int32),
+                "cand_counts": torch.zeros((batch, n_heads), device=device, dtype=torch.int32),
             }
             self._bufs[key] = ws
         return ws
@@ -891,6 +1016,7 @@ def certsplash_decode(
     alibi_slopes: Optional[torch.Tensor] = None,
     append_cache: bool = True,
     return_stats: bool = False,
+    use_split_max_lb: bool = True,
 ):
     """CertSplash v0.2 Ultra-Fast Fused Register-SRAM Paged Entmax Decode.
 
@@ -972,7 +1098,8 @@ def certsplash_decode(
             )
 
     if mode == "exact" or live_pages <= topk_pages:
-        if live_pages <= 32:
+        used_splitk = live_pages > 32
+        if not used_splitk:
             n_all = ((kv_cache.seq_lens + ps - 1) // ps).to(torch.int32).view(B, 1).expand(B, H_q).contiguous()
             _launch_decode(ws["all_pages_idx"], n_all, live_pages, append_tail=False)
         else:
@@ -1007,6 +1134,7 @@ def certsplash_decode(
                 ws["split_max"],
                 ws["cand_scores"],
                 ws["cand_pos"],
+                ws["cand_counts"],
                 out3,
                 ws["taus"],
                 stride_vb=v_cache.stride(0), stride_vt=v_cache.stride(1),
@@ -1021,10 +1149,18 @@ def certsplash_decode(
                 N_HEADS=H_q, N_KV_HEADS=H_kv,
                 HEAD_DIM=D, PAGE_SIZE=ps,
                 NUM_SPLITS=num_splits, MAX_CAND=1024,
+                USE_SPLIT_MAX_LB=bool(use_split_max_lb),
                 num_warps=4,
             )
         if return_stats:
-            return out, {"mode": "exact", "pages_attended": live_pages, "certified_exact": True, "repaired": False}
+            stats = {"mode": "exact", "pages_attended": live_pages, "certified_exact": True, "repaired": False}
+            if used_splitk:
+                cc = ws["cand_counts"]
+                stats["cand_counts"] = cc.clone()
+                stats["max_cand_count"] = int(cc.max().item())
+                stats["mean_cand_count"] = float(cc.float().mean().item())
+                stats["fallback_heads"] = int((cc > 1024).sum().item())
+            return out, stats
         return out
 
     # =========================================================================
@@ -1055,10 +1191,14 @@ def certsplash_decode(
         num_warps=4,
     )
 
-    # Zero-allocation per-head top-k directly into preallocated workspace buffers!
+    # Zero-allocation per-head top-k directly into preallocated workspace buffers,
+    # masking sentinel/out-of-range/tail slots to -1 for heterogeneous batches!
     k_hist = topk_pages - 1
     ub_live = ws["page_ub"][:, :, :live_pages]
-    torch.topk(ub_live, k=k_hist, dim=-1, largest=True, sorted=True, out=(ws["top_vals"], ws["top_idx"]))
+    select_decode_pages(
+        ub_live, kv_cache.seq_lens, ps, topk_pages,
+        out_vals=ws["top_vals"], out_idx=ws["top_idx"],
+    )
 
     # =========================================================================
     # LAUNCH 2: Single-Launch Per-Head Register-Resident Fused SRAM Decoder

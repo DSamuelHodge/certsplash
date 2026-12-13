@@ -116,3 +116,32 @@ This document records all kernel fixes, verification findings, and benchmark upd
   - Temperature-flattened `Qwen2.5-1.5B` at 64K (`α=1.5`): `T=2.0` (`fb: 6 -> 0/336`, `p99=498`); `T=4.0` (`fb: 90 -> 5/336`, `p99=1,473`, `max=3,619`).
   - Native $\alpha=4/3$ continual-pretrained Llama-1B (`afonso-baldo/1B_cpt_dolmino_entmax43_lr2e-5_decay-step-25000`, 16 layers / 512 heads, `D=64`, `S=16K`): genuinely flatter logits (`std p10/p50/p90 = 1.37/1.93/2.76`) and wider candidates (`p50/p95/p99/max = 10/409/657/786`, `noLB max = 2,805`), with all `6/512` overflowing heads rescued by lazy LB (`fb: 6 -> 0/512`, `rel_L2 = 2.41e-4`).
 - **Test 3 margin:** Widened `bmask_pruned_frac > 0.60` (against `71.1%` measured) in `benchmarks/verify_correctness.py`.
+
+
+---
+
+## 5. Round-3 Final Polish: Same-Seed Eager vs. Lazy LB A/B, Per-Config FP64 Fallback Errors, FlashInfer Paged Baseline, & Entmax-CPT 1B Latency
+
+### 5.1 Same-Seed Eager vs. Lazy Split-Max LB A/B (`S=65,536`, `Hq=32, Hkv=8, D=128`)
+- **Finding:** Eager split-max LB beats lazy LB across **all** regimes—on peaked heads (`σ=2.5, α=1.5`: `L2 = 0.055 vs 0.074 ms`, `Tot = 0.751 vs 0.773 ms`, cutting Pass-1 candidate writes from `79 -> 20`), on borderline heads (`σ=1.0, α=1.5`: `L2 = 0.081 vs 0.161 ms`, `Tot = 0.777 vs 0.857 ms`; `σ=0.3, α=2.0`: `L2 = 0.066 vs 0.113 ms`, `Tot = 0.763 vs 0.810 ms`), and across all 16 layers of `entmax43-1B` (`3.105 vs 3.149 ms`, `-18 to -23 µs` on overflowing layers `L8/L11/L14`).
+- **Why lazy reported `1,018` / `989`:** Overflowing heads dropped to the exact same `106` / `49` counts as eager LB, while non-overflowing heads (`<= 1,024`) skipped LB and overflowing heads paid for a second `SCORES_BUF` scan. Reverted `use_split_max_lb=True` to **eager** LB as the default while keeping the compacted + 16-bin histogram + 16-row-batched `V` fallback.
+
+### 5.2 Per-Config FP64 Oracle Accuracy on the Compacted Fallback Path (`S=65,536`)
+- Identical to 3 significant digits across `OFF`, `LAZY`, and `EAGER`:
+  - `σ=2.5, α=1.5`: `abs=9.58e-4`, `rel_inf=2.80e-4`, `rel_L2=1.79e-4`
+  - `σ=1.0, α=1.5`: `abs=7.79e-4`, `rel_inf=2.77e-4`, `rel_L2=2.04e-4`
+  - `σ=0.3, α=1.5`: `abs=1.76e-4`, `rel_inf=3.00e-4`, `rel_L2=2.08e-4`
+  - `σ=0.3, α=2.0`: `abs=4.86e-4`, `rel_inf=2.51e-4`, `rel_L2=2.06e-4`
+  - `σ=0.3, α=1.25` (`20,723` active `V` rows/head): `abs=3.00e-5`, `rel_inf=2.82e-4`, `rel_L2=2.07e-4`
+
+### 5.3 Paged KV Baseline (`FlashInfer 0.7.7`) & `B=16` Anomaly Resolution
+- Apples-to-apples cold-L2 CUDA-Graph (`Hq=32, Hkv=8, D=128, page=16`, NHD) against `flashinfer.BatchDecodeWithPagedKVCacheWrapper` (best of TC/CC):
+  - `B=1, 4K–128K`: **1.19×** (`4K`) and **1.50×–1.58×** (`16K–128K`: `0.245 vs 0.387 ms`, `0.461 vs 0.694 ms`, `0.785 vs 1.219 ms`, `1.463 vs 2.275 ms`).
+  - `B=4..8, 16K–64K`: **1.58×–1.62×** (`B=8, 64K` with `SC=67.1 MB > 48 MB L2`: `5.309 vs 8.627 ms = 1.62×`).
+  - `B=16, 16K` (1,074 MB KV): FlashInfer stays flat at `4.398 ms` (vs `4.362 ms` at `B=4, 64K`), confirming PyTorch contiguous SDPA's `5.316 ms` (`2.06×`) is a PyTorch dispatch anomaly; CertSplash-Exact (`2.581 ms`) is **1.70×** vs FlashInfer, with the consistent range across `16K–128K` reported as **1.5×–1.6×**.
+
+### 5.4 All-16-Layer Cold-L2 Decode Latency on `entmax43-1B` (`S=16K, D=64, α=4/3`, Native Entmax-4/3 Prefill)
+- Across all 16 layers (512 heads, `8/512` overflowing heads on `L8/L11/L14` all rescued to `0/512` by eager LB):
+  - 16-layer sum: `SDPA = 3.248 ms` vs `OFF = 3.137 ms (1.04×)`, `LAZY = 3.149 ms (1.03×)`, **`EAGER = 3.105 ms (1.05×)`**.
+  - Overflowing layers: `L8` (`6/32` overflow `2895->793`: SDPA `0.200`, Eager `0.216 ms` = `0.93×`, Lazy `0.234 ms`); `L11` (`1/32`, `1199->360`: SDPA `0.204`, Eager `0.196 ms` = `1.04×`, Lazy `0.219 ms`); `L14` (`1/32`, `1037->272`: SDPA `0.204`, Eager `0.194 ms` = `1.05×`, Lazy `0.213 ms`).
+- Reproducible script added at `benchmarks/bench_fallback_and_scaling.py`.

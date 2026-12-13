@@ -405,9 +405,9 @@ def verify_controlled_logit_decode(device: str):
         assert st_reg["max_cand_count"] == 4 and st_reg["cand_counts"].min().item() == 4
         torch.testing.assert_close(o_reg.double(), ref_reg, rtol=2e-3, atol=2e-3)
 
-    # 6b. Lazy split-max lower bound ablation:
-    #   (i) On non-overflowing heads (<= 1024 cands), lazy LB must NOT run (zero overhead).
-    #   (ii) On overflowing flat heads (> 1024 cands), lazy LB must trigger and tighten candidates.
+    # 6b. Eager split-max lower bound ablation:
+    #   (i) On moderate heads (<= 1024 cands), eager LB tightens candidates up front to cut Pass-1 writes.
+    #   (ii) On overflowing flat heads (> 1024 cands), eager LB rescues them to the register path in 1 scan.
     torch.manual_seed(321)
     S_ab = 16384
     q_ab = torch.randn(B, H, 1, D, device=device, dtype=torch.float16)
@@ -426,12 +426,13 @@ def verify_controlled_logit_decode(device: str):
     )
     torch.testing.assert_close(o_nolb.double(), ref_ab, rtol=2e-3, atol=2e-3)
     torch.testing.assert_close(o_lb.double(), ref_ab, rtol=2e-3, atol=2e-3)
-    assert st_nolb["max_cand_count"] <= 1024 and st_lb["max_cand_count"] == st_nolb["max_cand_count"], (
-        f"Expected lazy LB to skip non-overflowing heads: {st_lb['max_cand_count']} vs {st_nolb['max_cand_count']}"
+    assert st_lb["max_cand_count"] < st_nolb["max_cand_count"], (
+        f"Expected eager split-max LB to tighten candidates: {st_lb['max_cand_count']} vs {st_nolb['max_cand_count']}"
     )
     print(
-        f"  Lazy LB non-overflow check (S={S_ab}, sigma=1.0, a=1.5) | "
-        f"no_lb={st_nolb['max_cand_count']} == lazy_lb={st_lb['max_cand_count']} (0 overhead)"
+        f"  Eager LB moderate ablation (S={S_ab}, sigma=1.0, a=1.5) | "
+        f"no_lb={st_nolb['max_cand_count']} -> eager_lb={st_lb['max_cand_count']} "
+        f"(err={(o_lb.double()-ref_ab).abs().max().item():.1e})"
     )
 
     logits_fb = torch.randn(B, H, S_ab, device=device, dtype=torch.float32) * 0.3
@@ -447,13 +448,13 @@ def verify_controlled_logit_decode(device: str):
     )
     torch.testing.assert_close(o_fb_nolb.double(), ref_fb, rtol=2e-3, atol=2e-3)
     torch.testing.assert_close(o_fb_lb.double(), ref_fb, rtol=2e-3, atol=2e-3)
-    assert st_fb_nolb["fallback_heads"] > 0 and st_fb_lb["max_cand_count"] < st_fb_nolb["max_cand_count"], (
-        f"Expected lazy LB to tighten overflowing heads: {st_fb_lb['max_cand_count']} vs {st_fb_nolb['max_cand_count']}"
+    assert st_fb_nolb["fallback_heads"] > 0 and st_fb_lb["fallback_heads"] == 0 and st_fb_lb["max_cand_count"] < st_fb_nolb["max_cand_count"], (
+        f"Expected eager LB to rescue overflowing heads: {st_fb_lb['max_cand_count']} vs {st_fb_nolb['max_cand_count']}"
     )
     print(
-        f"  Lazy LB overflow ablation (S={S_ab}, sigma=0.3, a=2.0) | "
+        f"  Eager LB overflow ablation (S={S_ab}, sigma=0.3, a=2.0) | "
         f"no_lb: max_c={st_fb_nolb['max_cand_count']} fb={st_fb_nolb['fallback_heads']} err={(o_fb_nolb.double()-ref_fb).abs().max().item():.1e} -> "
-        f"lazy_lb: max_c={st_fb_lb['max_cand_count']} fb={st_fb_lb['fallback_heads']} err={(o_fb_lb.double()-ref_fb).abs().max().item():.1e}"
+        f"eager_lb: max_c={st_fb_lb['max_cand_count']} fb={st_fb_lb['fallback_heads']} err={(o_fb_lb.double()-ref_fb).abs().max().item():.1e}"
     )
 
     # 6c. Controlled-logit sweep: alpha x sigma x S (Hq == Hkv == 4)

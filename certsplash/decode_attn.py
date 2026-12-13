@@ -769,16 +769,24 @@ def _splitk_exact_tau_v_kernel(
 
     SCORES_BUF holds scaled scores z = (alpha - 1) * (q . k / sqrt(d) [+ alibi]).
     Uses the exact mathematical identity tau* >= max(z) - 1 for all alpha > 1
-    (equivalently q . k / sqrt(d) > max - 1 / (alpha - 1) in unscaled logit units):
-      - Scans L2-resident SCORES_BUF ONCE to pack all tokens with z > max(z) - 1.
-      - When <= MAX_CAND candidates (99.99% of LLM heads), pays ZERO split-max LB
-        overhead, solves exact tau* 100% in registers, and gathers ONLY active V rows.
-      - On overflow (> MAX_CAND), lazily computes the provable Active-Set split-max
-        lower bound tau*(split_max) <= tau* (when USE_SPLIT_MAX_LB=True), compacts
-        surviving candidates in-place into SCORES_BUF / FB_POS with a 16-bin histogram
-        warm-start, returns to the register path if <= MAX_CAND survive, or runs
-        histogram-warm-started Halley + vectorized active-V gather strictly over the
-        compacted candidate subset.
+    (equivalently q . k / sqrt(d) > max - 1 / (alpha - 1) in unscaled logit units),
+    eagerly tightened in registers via the provable Active-Set split-max lower bound
+    tau*(split_max) <= tau* when USE_SPLIT_MAX_LB=True:
+      - Computes the certified split-max lower bound up front in registers (<= 6 early-exit
+        Halley steps over NUM_SPLITS <= 64, advancing t_lo_filter only when sum > 1.0001).
+        Same-seed A/B shows eager LB beats lazy LB on both peaked heads (by cutting Pass-1
+        candidate writes) and borderline/overflowing heads (by avoiding a second score scan).
+      - Scans SCORES_BUF ONCE to pack all tokens with z > t_lo_filter.
+      - When <= MAX_CAND candidates (99.99% of LLM heads), solves exact tau* 100% in
+        registers and gathers ONLY active V rows.
+      - On overflow (> MAX_CAND), compacts surviving (z, pos) in-place into SCORES_BUF /
+        FB_POS with a 16-bin histogram warm-start, runs early-exit Halley strictly over
+        the compacted subset, and gathers active V rows in 16-row-batched (16, D) tiles.
+
+    Buffer ownership note: SCORES_BUF[req, head, :] is exclusively owned by CTA (req, head)
+    and is never read by any downstream caller, stats hook, or retry path after Launch 2.
+    In-place compaction inside the overflow branch is strictly race-free because each
+    MAX_CAND tile is loaded into registers before storing and ranks[j] <= st + j < st + MAX_CAND.
     """
     req = tl.program_id(0)
     head = tl.program_id(1)
@@ -805,20 +813,46 @@ def _splitk_exact_tau_v_kernel(
     t_hi_exact = mval - tl.exp2((1.0 - ALPHA) * tl.log2(tl.maximum(seq_len.to(tl.float32), 1.0)))
     t_lo_filter = t_lo_exact
 
+    # Eager provable Active-Set split-max lower bound: each finite split max is a distinct
+    # real token from a disjoint split, so tau*(sm_vals) <= tau*(all tokens). Only advance
+    # t_lo_filter when sum([sm_vals - t]_+^beta) > 1.0001 (targeting 1.001) to remain
+    # strictly below tau* under FP32 rounding, including after 1-step Newton at alpha = 2.0.
+    if USE_SPLIT_MAX_LB and (NUM_SPLITS > 1):
+        sp_valid = sm_vals > -1.0e30
+        sp_cnt = tl.sum(sp_valid.to(tl.int32), axis=0)
+        sp_lo = t_lo_exact
+        sp_hi = mval - tl.exp2((1.0 - ALPHA) * tl.log2(tl.maximum(sp_cnt.to(tl.float32), 1.0)))
+        sp_t = 0.5 * (sp_lo + sp_hi)
+        sp_done = tl.full((), 0, dtype=tl.int32)
+        for _ in range(6):
+            if sp_done == 0:
+                sp_act = sp_valid & (sm_vals > sp_t)
+                sp_dx = tl.where(sp_act, sm_vals - sp_t, 0.0)
+                sm0, sm1, sm2 = _entmax_moments(sp_dx, sp_act, ALPHA)
+                sa0 = tl.sum(sm0, axis=0)
+                sa1 = tl.sum(sm1, axis=0)
+                sa2 = tl.sum(sm2, axis=0)
+                t_lo_filter = tl.where(sa0 > 1.0001, tl.maximum(t_lo_filter, sp_t), t_lo_filter)
+                inv_tgt: tl.constexpr = 1.0 / 1.001
+                sp_t, sp_lo, sp_hi = safeguarded_halley_step(
+                    sp_t, sp_lo, sp_hi, sa0 * inv_tgt, sa1 * inv_tgt, sa2 * inv_tgt, ALPHA
+                )
+                sp_done = tl.where((tl.abs(sa0 - 1.001) <= 1.0e-5) | ((sp_hi - sp_lo) <= 1.0e-5), 1, 0)
+        t_lo_filter = tl.minimum(t_lo_filter, t_hi_exact)
+
     sc_base = SCORES_BUF + req * stride_scb + head * stride_sch
     fp_base = FB_POS + req * stride_scb + head * stride_sch
     cs_base = CAND_SCORES + req * stride_cb + head * stride_ch
     cp_base = CAND_POS + req * stride_cb + head * stride_ch
 
-    # Fast Pass 1: single vectorized pass over L2-resident scaled scores z (z > max(z) - 1)
-    # Typical peaked heads pay ZERO split-max LB overhead and ZERO compaction writes.
+    # Single vectorized pass over SCORES_BUF to pack provable candidates (z > t_lo_filter)
     offs_c = tl.arange(0, MAX_CAND)
     n_cand = 0
     for st in range(0, seq_len, MAX_CAND):
         idx = st + offs_c
         in_b = idx < seq_len
         s_tile = tl.load(sc_base + idx, mask=in_b, other=-float("inf"))
-        keep = in_b & (s_tile > t_lo_exact)
+        keep = in_b & (s_tile > t_lo_filter)
         keep_i = keep.to(tl.int32)
         cnt = tl.sum(keep_i, axis=0)
         if cnt > 0:
@@ -828,60 +862,10 @@ def _splitk_exact_tau_v_kernel(
                 tl.store(cp_base + ranks, idx, mask=keep)
             n_cand += cnt
 
+    tl.store(CAND_COUNTS + req * stride_tb + head, n_cand)
+
     acc = tl.zeros((HEAD_DIM,), dtype=tl.float32)
     t = 0.5 * (t_lo_filter + t_hi_exact)
-    hist16 = tl.zeros((16,), dtype=tl.int32)
-
-    if n_cand > MAX_CAND:
-        # Lazy provable split-max lower bound: only paid on flat heads that overflow MAX_CAND.
-        if USE_SPLIT_MAX_LB and (NUM_SPLITS > 1):
-            sp_valid = sm_vals > -1.0e30
-            sp_cnt = tl.sum(sp_valid.to(tl.int32), axis=0)
-            sp_lo = t_lo_exact
-            sp_hi = mval - tl.exp2((1.0 - ALPHA) * tl.log2(tl.maximum(sp_cnt.to(tl.float32), 1.0)))
-            sp_t = 0.5 * (sp_lo + sp_hi)
-            sp_done = tl.full((), 0, dtype=tl.int32)
-            for _ in range(6):
-                if sp_done == 0:
-                    sp_act = sp_valid & (sm_vals > sp_t)
-                    sp_dx = tl.where(sp_act, sm_vals - sp_t, 0.0)
-                    sm0, sm1, sm2 = _entmax_moments(sp_dx, sp_act, ALPHA)
-                    sa0 = tl.sum(sm0, axis=0)
-                    sa1 = tl.sum(sm1, axis=0)
-                    sa2 = tl.sum(sm2, axis=0)
-                    t_lo_filter = tl.where(sa0 > 1.0001, tl.maximum(t_lo_filter, sp_t), t_lo_filter)
-                    inv_tgt: tl.constexpr = 1.0 / 1.001
-                    sp_t, sp_lo, sp_hi = safeguarded_halley_step(
-                        sp_t, sp_lo, sp_hi, sa0 * inv_tgt, sa1 * inv_tgt, sa2 * inv_tgt, ALPHA
-                    )
-                    sp_done = tl.where((tl.abs(sa0 - 1.001) <= 1.0e-5) | ((sp_hi - sp_lo) <= 1.0e-5), 1, 0)
-            t_lo_filter = tl.minimum(t_lo_filter, t_hi_exact)
-
-        # Single-pass in-place compaction into SCORES_BUF / FB_POS + 16-bin histogram over [t_lo_filter, mval].
-        # Safe in-place: write cursor ranks[j] <= st + j < st + MAX_CAND (never overwrites unread future tiles).
-        span = tl.maximum(mval - t_lo_filter, 1.0e-6)
-        inv_bw = 16.0 / span
-        n_comp = 0
-        for st in range(0, seq_len, MAX_CAND):
-            idx = st + offs_c
-            in_b = idx < seq_len
-            s_tile = tl.load(sc_base + idx, mask=in_b, other=-float("inf"))
-            keep = in_b & (s_tile > t_lo_filter)
-            keep_i = keep.to(tl.int32)
-            cnt = tl.sum(keep_i, axis=0)
-            if cnt > 0:
-                ranks = n_comp + tl.cumsum(keep_i, axis=0) - 1
-                tl.store(sc_base + ranks, s_tile, mask=keep)
-                tl.store(fp_base + ranks, idx, mask=keep)
-                if n_comp + cnt <= MAX_CAND:
-                    tl.store(cs_base + ranks, s_tile, mask=keep)
-                    tl.store(cp_base + ranks, idx, mask=keep)
-                bin_id = tl.minimum(tl.maximum(((s_tile - t_lo_filter) * inv_bw).to(tl.int32), 0), 15)
-                hist16 += tl.histogram(bin_id, 16, mask=keep)
-                n_comp += cnt
-        n_cand = n_comp
-
-    tl.store(CAND_COUNTS + req * stride_tb + head, n_cand)
 
     if n_cand <= MAX_CAND:
         c_valid = offs_c < n_cand
@@ -890,7 +874,6 @@ def _splitk_exact_tau_v_kernel(
 
         t_lo = t_lo_filter
         t_hi = t_hi_exact
-        t = 0.5 * (t_lo + t_hi)
         done = tl.full((), 0, dtype=tl.int32)
         for _ in range(12):
             if done == 0:
@@ -928,10 +911,32 @@ def _splitk_exact_tau_v_kernel(
             ).to(tl.float32)
             acc += p_i * v_row
     else:
-        # Exact compacted streaming fallback (> MAX_CAND survivors even after lazy split-max LB):
-        # 1) 16-bin histogram warm-start in registers -> cuts Halley to ~2-3 passes.
+        # Exact compacted streaming fallback (> MAX_CAND survivors):
+        # 1) Single-pass in-place compaction into private SCORES_BUF[0:n_comp] / FB_POS[0:n_comp]
+        #    + 16-bin histogram over [t_lo_filter, mval]. Safe in-place: CTA (req, head) exclusively
+        #    owns SCORES_BUF[req, head, :], loads each tile fully before writing, and ranks[j] <= st + j.
+        hist16 = tl.zeros((16,), dtype=tl.int32)
+        span = tl.maximum(mval - t_lo_filter, 1.0e-6)
+        inv_bw = 16.0 / span
+        n_comp = 0
+        for st in range(0, seq_len, MAX_CAND):
+            idx = st + offs_c
+            in_b = idx < seq_len
+            s_tile = tl.load(sc_base + idx, mask=in_b, other=-float("inf"))
+            keep = in_b & (s_tile > t_lo_filter)
+            keep_i = keep.to(tl.int32)
+            cnt = tl.sum(keep_i, axis=0)
+            if cnt > 0:
+                ranks = n_comp + tl.cumsum(keep_i, axis=0) - 1
+                tl.store(sc_base + ranks, s_tile, mask=keep)
+                tl.store(fp_base + ranks, idx, mask=keep)
+                bin_id = tl.minimum(tl.maximum(((s_tile - t_lo_filter) * inv_bw).to(tl.int32), 0), 15)
+                hist16 += tl.histogram(bin_id, 16, mask=keep)
+                n_comp += cnt
+
+        # 2) 16-bin histogram warm-start in registers -> cuts Halley to ~2-3 passes.
         bins_idx = tl.arange(0, 16)
-        bw = tl.maximum(mval - t_lo_filter, 1.0e-6) * 0.0625
+        bw = span * 0.0625
         centers = t_lo_filter + (bins_idx.to(tl.float32) + 0.5) * bw
         counts_f = hist16.to(tl.float32)
         h_lo = t_lo_filter
@@ -947,16 +952,16 @@ def _splitk_exact_tau_v_kernel(
             t, h_lo, h_hi = safeguarded_halley_step(t, h_lo, h_hi, ha0, ha1, ha2, ALPHA)
         t = tl.minimum(tl.maximum(t, t_lo_filter), t_hi_exact)
 
-        # 2) Safeguarded Halley strictly over compacted SCORES_BUF[0 : n_cand]
+        # 3) Safeguarded Halley strictly over compacted SCORES_BUF[0 : n_comp]
         t_lo = t_lo_filter
         t_hi = t_hi_exact
         done = tl.full((), 0, dtype=tl.int32)
         for _ in range(12):
             if done == 0:
                 a0, a1, a2 = 0.0, 0.0, 0.0
-                for st in range(0, n_cand, MAX_CAND):
+                for st in range(0, n_comp, MAX_CAND):
                     idx_s = st + offs_c
-                    in_s = idx_s < n_cand
+                    in_s = idx_s < n_comp
                     s_s = tl.load(sc_base + idx_s, mask=in_s, other=-float("inf"))
                     act_s = in_s & (s_s > t)
                     dx_s = tl.where(act_s, s_s - t, 0.0)
@@ -967,12 +972,12 @@ def _splitk_exact_tau_v_kernel(
                 t, t_lo, t_hi = safeguarded_halley_step(t, t_lo, t_hi, a0, a1, a2, ALPHA)
                 done = tl.where((tl.abs(a0 - 1.0) <= 1.0e-6) | ((t_hi - t_lo) <= 1.0e-6), 1, 0)
 
-        # 3) Vectorized 16-row-batched active-V gather strictly over compacted [0 : n_cand] in MAX_CAND tiles
+        # 4) Vectorized 16-row-batched active-V gather strictly over compacted [0 : n_comp]
         bt_req = BLOCK_TABLE + req * stride_btb
         offs_v = tl.arange(0, 16)
-        for st in range(0, n_cand, MAX_CAND):
+        for st in range(0, n_comp, MAX_CAND):
             idx_s = st + offs_c
-            in_s = idx_s < n_cand
+            in_s = idx_s < n_comp
             s_s = tl.load(sc_base + idx_s, mask=in_s, other=-float("inf"))
             act_s = in_s & (s_s > t)
             act_i = act_s.to(tl.int32)

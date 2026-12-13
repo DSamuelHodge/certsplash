@@ -243,9 +243,10 @@ def verify_pruned_path(device: str):
     )
     print(f"  FP32 (TF32=OFF) P vs NP (tol 1e-5): fwd={pnp_f:.2e}, dQ={pnp_q:.2e}, dK={pnp_k:.2e}, dV={pnp_v:.2e}")
     assert st_np["pass1_pruned_frac"] == 0.0
-    # At N=2048 causal (32 blocks, 16-block sub-chunks), architectural ceiling for Pass-1 pruning is 256/528 = 48.5%
+    # At N=2048 causal (32 blocks, 16-block sub-chunks), architectural ceiling for Pass-1 pruning is 256/528 = 48.5%.
+    # Measured: ~40.0% Pass-1 bound-pruned and ~71.1% bmask-pruned; thresholds keep >=5-10% safety margin.
     assert st_p["pass1_pruned_frac"] > 0.35, f"Expected heavy Pass-1 bound pruning, got {st_p['pass1_pruned_frac']:.3f}"
-    assert st_p["bmask_pruned_frac"] > 0.70, f"Expected >70% bmask blocks pruned, got {st_p['bmask_pruned_frac']:.3f}"
+    assert st_p["bmask_pruned_frac"] > 0.60, f"Expected >60% bmask blocks pruned, got {st_p['bmask_pruned_frac']:.3f}"
     torch.testing.assert_close(op, onp, rtol=1e-4, atol=1e-5)
     torch.testing.assert_close(qp.grad, qnp.grad, rtol=1e-4, atol=1e-5)
     torch.testing.assert_close(kp.grad, knp.grad, rtol=1e-4, atol=1e-5)
@@ -404,7 +405,9 @@ def verify_controlled_logit_decode(device: str):
         assert st_reg["max_cand_count"] == 4 and st_reg["cand_counts"].min().item() == 4
         torch.testing.assert_close(o_reg.double(), ref_reg, rtol=2e-3, atol=2e-3)
 
-    # 6b. Split-max lower bound ablation on moderate logits (S=16384, sigma=1.0, alpha=1.5)
+    # 6b. Lazy split-max lower bound ablation:
+    #   (i) On non-overflowing heads (<= 1024 cands), lazy LB must NOT run (zero overhead).
+    #   (ii) On overflowing flat heads (> 1024 cands), lazy LB must trigger and tighten candidates.
     torch.manual_seed(321)
     S_ab = 16384
     q_ab = torch.randn(B, H, 1, D, device=device, dtype=torch.float16)
@@ -423,13 +426,34 @@ def verify_controlled_logit_decode(device: str):
     )
     torch.testing.assert_close(o_nolb.double(), ref_ab, rtol=2e-3, atol=2e-3)
     torch.testing.assert_close(o_lb.double(), ref_ab, rtol=2e-3, atol=2e-3)
-    assert st_lb["max_cand_count"] < st_nolb["max_cand_count"], (
-        f"Expected split-max LB to tighten candidates: {st_lb['max_cand_count']} vs {st_nolb['max_cand_count']}"
+    assert st_nolb["max_cand_count"] <= 1024 and st_lb["max_cand_count"] == st_nolb["max_cand_count"], (
+        f"Expected lazy LB to skip non-overflowing heads: {st_lb['max_cand_count']} vs {st_nolb['max_cand_count']}"
     )
     print(
-        f"  Split-max LB ablation (S={S_ab}, sigma=1.0, a=1.5) | "
-        f"no_lb: max_c={st_nolb['max_cand_count']} err={(o_nolb.double()-ref_ab).abs().max().item():.1e} -> "
-        f"with_lb: max_c={st_lb['max_cand_count']} err={(o_lb.double()-ref_ab).abs().max().item():.1e}"
+        f"  Lazy LB non-overflow check (S={S_ab}, sigma=1.0, a=1.5) | "
+        f"no_lb={st_nolb['max_cand_count']} == lazy_lb={st_lb['max_cand_count']} (0 overhead)"
+    )
+
+    logits_fb = torch.randn(B, H, S_ab, device=device, dtype=torch.float32) * 0.3
+    k_fb = build_controlled_keys(q_ab, logits_fb, noise_scale=0.2)
+    cache_fb = CertPagedKVCache(page_size=16, max_seq_len=S_ab + 64)
+    cache_fb.initialize(k_fb, v_ab)
+    ref_fb = ref_decode_f64(q_ab, k_fb, v_ab, alpha=2.0)
+    o_fb_nolb, st_fb_nolb = certsplash_decode(
+        q_ab, cache_fb, alpha=2.0, mode="exact", append_cache=False, return_stats=True, use_split_max_lb=False
+    )
+    o_fb_lb, st_fb_lb = certsplash_decode(
+        q_ab, cache_fb, alpha=2.0, mode="exact", append_cache=False, return_stats=True, use_split_max_lb=True
+    )
+    torch.testing.assert_close(o_fb_nolb.double(), ref_fb, rtol=2e-3, atol=2e-3)
+    torch.testing.assert_close(o_fb_lb.double(), ref_fb, rtol=2e-3, atol=2e-3)
+    assert st_fb_nolb["fallback_heads"] > 0 and st_fb_lb["max_cand_count"] < st_fb_nolb["max_cand_count"], (
+        f"Expected lazy LB to tighten overflowing heads: {st_fb_lb['max_cand_count']} vs {st_fb_nolb['max_cand_count']}"
+    )
+    print(
+        f"  Lazy LB overflow ablation (S={S_ab}, sigma=0.3, a=2.0) | "
+        f"no_lb: max_c={st_fb_nolb['max_cand_count']} fb={st_fb_nolb['fallback_heads']} err={(o_fb_nolb.double()-ref_fb).abs().max().item():.1e} -> "
+        f"lazy_lb: max_c={st_fb_lb['max_cand_count']} fb={st_fb_lb['fallback_heads']} err={(o_fb_lb.double()-ref_fb).abs().max().item():.1e}"
     )
 
     # 6c. Controlled-logit sweep: alpha x sigma x S (Hq == Hkv == 4)

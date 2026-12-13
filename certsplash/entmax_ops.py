@@ -31,11 +31,18 @@ def _entmax_moments(x, mask, alpha: tl.constexpr):
         return tl.where(mask, x2 * x, 0.0), tl.where(mask, x2, 0.0), tl.where(mask, x, 0.0)
     else:
         beta: tl.constexpr = 1.0 / (alpha - 1.0)
-        return (
-            tl.where(mask, _pow_pos(x, beta), 0.0),
-            tl.where(mask, _pow_pos(x, beta - 1.0), 0.0),
-            tl.where(mask, _pow_pos(x, beta - 2.0), 0.0),
-        )
+        if beta > 2.0:
+            p2 = tl.where(mask, _pow_pos(x, beta - 2.0), 0.0)
+            p1 = p2 * x
+            p0 = p1 * x
+            return p0, p1, p2
+        else:
+            pos = mask & (x > 0.0)
+            lx = tl.log2(tl.maximum(x, 1.0e-30))
+            p1 = tl.where(pos, tl.exp2(lx * (beta - 1.0)), 0.0)
+            p0 = p1 * x
+            p2 = tl.where(pos, tl.exp2(lx * (beta - 2.0)), 0.0)
+            return p0, p1, p2
 
 
 @triton.jit

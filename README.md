@@ -15,9 +15,10 @@ CertSplash is a unified Triton kernel library for $\alpha$-entmax adaptive spars
    - Defaults to `use_bound_pruning=False` (zero metadata overhead on real post-RoPE keys, where Box/Sphere block bounds are loose due to RoPE rotation), with optional `use_bound_pruning=True` (exact Active-Set Box pruning, matching unpruned FP32 within solver tolerance) for spatially clustered KV workloads.
 
 2. **2-Launch Fused Split-K Exact FlashEntmax Decode (`certsplash_decode`, `mode="exact"`)**:
-   - Exploits the exact mathematical identity $\tau^* \ge \max(z) - 1$ for all $\alpha > 1$ in scaled score units $z = (\alpha - 1)\,\frac{q \cdot k}{\sqrt{d}}$ (equivalently $\frac{q \cdot k}{\sqrt{d}} > \max\!\left(\frac{q \cdot k}{\sqrt{d}}\right) - \frac{1}{\alpha - 1}$ in unscaled logit units), optionally tightened in registers via the provable Active-Set split-max lower bound $\tau^*(\text{split\_max}) \le \tau^*$ (`use_split_max_lb=True`, zero extra HBM traffic):
+   - Exploits the exact mathematical identity $\tau^* \ge \max(z) - 1$ for all $\alpha > 1$ in scaled score units $z = (\alpha - 1)\,\frac{q \cdot k}{\sqrt{d}}$ (equivalently $\frac{q \cdot k}{\sqrt{d}} > \max\!\left(\frac{q \cdot k}{\sqrt{d}}\right) - \frac{1}{\alpha - 1}$ in unscaled logit units), with a **lazy** register-resident Active-Set split-max lower bound $\tau^*(\text{split\_max}) \le \tau^*$ (`use_split_max_lb=True`, default):
      - **Launch 1**: Grid `(B, H_kv, NUM_SPLITS)` scans `K` pages ONCE per KV head via Tensor Cores (0 `V` reads, 0 metadata bytes), storing scaled scores $z$ (plus scaled ALiBi bias if enabled) and per-split maxima.
-     - **Launch 2**: Grid `(B, H_q)` performs a single vectorized L2 pass filtering `z > t_lo` (with `t_lo >= max(z) - 1`), solves exact global $\tau^*$ in registers (with exact streaming fallback if `>1024` candidates), and gathers **only the truly active `V` rows** — cutting HBM KV reads by **~2×** vs dense FlashDecoding SDPA with **no approximation beyond FP16/FP32 rounding**.
+     - **Launch 2**: Grid `(B, H_q)` scans `SCORES_BUF` once for `z > max(z) - 1`. On typical heads (`<= 1024` candidates), it pays **zero** split-max LB overhead, solves exact $\tau^*$ in registers (early-exit safeguarded Halley, up to 12 steps), and gathers **only the truly active `V` rows**. On flat-logit overflow (`> 1024` candidates), it lazily tightens `t_lo` via the certified split-max lower bound, compacts surviving `(z, pos)` in-place with a 16-bin histogram warm-start, returns to the register path if `<= 1024` survive, or runs histogram-warm-started Halley + 16-row-batched active-`V` gather strictly over the compacted candidates — preserving exactness with **no approximation beyond FP16/FP32 rounding**.
+     - *Realistic HBM ceiling:* Launch 1 moves `K` + `SCORES_BUF` writes at ~198 GB/s vs ~227 GB/s for FlashDecoding SDPA on L4, giving a realistic ceiling of **~1.6–1.7×** on sparse heads (achieved **1.49×–1.57×** from 16K–128K and `B=1..8`), while extremely flat generic-`pow` fallback regimes with tens of thousands of active `V` rows (e.g., $\sigma=0.3, \alpha=1.25$) run slower than dense SDPA (~`1.9×` slower at 64K).
    - **CUDA-Graph capturability**: `CertPagedKVCache.append()` uses a single zero-sync fixed-grid fused append + conditional metadata refresh kernel with an in-kernel capacity overflow guard (writes beyond `capacity_tokens` are dropped safely, `seq_lens` is clamped, and `overflow_flag` is set). With preallocated `max_seq_len` and static I/O buffers, Split-K `mode="exact"` (`live_pages > 32`) reads `seq_lens` dynamically from GPU and captures/replays with both `append_cache=True` and `append_cache=False` (call `cache.sync_host()` after graph replays to sync host `seq_lens_host` and check `overflow_flag`); short-context exact (`live_pages <= 32`), `mode="topk"`, and `mode="certified"` capture with `append_cache=False`.
    - Also provides `mode="topk"` (GQA-grouped page scoring + register-SRAM decode) and `mode="certified"` (per-head Exact Support Certificate repair for clustered KV / Needle-in-a-Haystack).
 
@@ -61,11 +62,11 @@ out_topk = certsplash_decode(q_step, cache, alpha=1.5, mode="topk", topk_pages=3
 
 ## Verified NVIDIA L4 GPU Benchmarks
 
-Measured on NVIDIA L4 (SM 8.9, 48 MB L2, ~300 GB/s HBM2e peak, PyTorch 2.14.1+cu130, Triton 3.8.0) against `adasplash==0.2.2`, `entmaxkv==0.2.0`, and PyTorch FlashAttention-2 / FlashDecoding SDPA (`pytorch_flash::flash_fwd_splitkv_kernel`). Real-LLM runs apply drop-in $\alpha=1.5$ entmax to softmax-trained `Qwen/Qwen2.5-1.5B` post-RoPE `Q, K, V`.
+Measured on a single **NVIDIA L4** GPU (SM 8.9, 48 MB L2, ~300 GB/s HBM2e peak, PyTorch 2.14.1+cu130, Triton 3.8.0) against `adasplash==0.2.2`, `entmaxkv==0.2.0`, and PyTorch FlashAttention-2 / FlashDecoding SDPA (`pytorch_flash::flash_fwd_splitkv_kernel`). Multi-GPU / Hopper–Ampere (A100/H100) scaling is not yet measured. Real-LLM evaluations cover all 28 layers of softmax-trained `Qwen/Qwen2.5-1.5B` (with drop-in quality/PPL metrics) and a 16-layer $\alpha = 4/3$ continual-pretrained Llama-1B checkpoint.
 
-### 1. Cold-L2 (128 MB Flushed) Synthetic-Gaussian Unclustered Llama-3-8B Decode (`B=1, Hq=32, Hkv=8, D=128, page=16, topk=32`)
+### 1. Cold-L2 (128 MB Flushed) Synthetic-Gaussian Unclustered Llama-3-8B Decode (`Hq=32, Hkv=8, D=128, page=16, topk=32`)
 
-CUDA-Graph medians (31 runs, 128 MB L2 flush before every replay; `torch.profiler` cold-L2 GPU time for EntmaxKV-Gaussian and per-launch breakdown).
+**A. `B = 1` vs. Baselines (`4K–64K`, CUDA-Graph medians with 128 MB L2 flush; `torch.profiler` for L1/L2 breakdown & EntmaxKV-Gaussian):**
 
 | `SEQ_LEN` | `K` / `K+V` | Dense SDPA ms (GB/s) | **CertSplash-Exact ms (L1 / L2)** | Exact vs SDPA | EntmaxKV-TopK ms | **CertSplash-TopK ms** | EntmaxKV-Gaus (Prof) |
 |---:|---:|---:|---:|---:|---:|---:|---:|
@@ -74,28 +75,62 @@ CUDA-Graph medians (31 runs, 128 MB L2 flush before every replay; `torch.profile
 | 32,768 | 67.1 / 134.2 MB | 0.676 (198.6) | **0.455** (0.418 / 0.030) | **1.49×** | 0.149 | 0.159 | 0.398 ms |
 | 65,536 | 134.2 / 268.4 MB | 1.184 (226.7) | **0.780** (0.716 / 0.055) | **1.52×** | 0.208 | 0.214 | 0.507 ms |
 
-*Per-launch profile (`torch.profiler`, cold-L2): Launch 1 (`_splitk_exact_k_scan_kernel`) accounts for 90%–93% of GPU time at 16K–64K (198 GB/s effective at 64K including the 8.4 MB score write), while Launch 2 (`_splitk_exact_tau_v_kernel`) accounts for 7%–10% (`0.055 ms` at 64K).*
+**B. Long-Context (`128K`) and Batched (`B > 1`, including `SCORES_BUF` L2 spill > 48 MB), apples-to-apples CUDA-Graph cold-L2 (`σ=2.5, α=1.5`):**
 
-### 2. Fallback-Regime Split-Max Lower Bound Benchmark (`S=65,536, Hq=32, Hkv=8, D=128`, Cold-L2 Graph ms)
+| `B` | `S` | `K+V` (MB) | `SCORES_BUF` (MB) | Dense SDPA ms | **CertSplash-Exact ms (L1 / L2)** | Exact vs SDPA |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 65,536 | 268.4 | 8.4 | 1.186 | **0.796** (0.697 / 0.074) | **1.49×** |
+| 1 | 131,072 | 536.9 | 16.8 | 2.192 | **1.440** (1.291 / 0.120) | **1.52×** |
+| 4 | 16,384 | 268.4 | 8.4 | 1.184 | **0.767** (0.702 / 0.039) | **1.54×** |
+| 8 | 16,384 | 536.9 | 16.8 | 2.195 | **1.434** (1.296 / 0.087) | **1.53×** |
+| 16 | 16,384 | 1,073.7 | 33.6 | 5.212 | **2.587** (2.387 / 0.162) | **2.02×** |
+| 4 | 65,536 | 1,073.7 | 33.6 | 4.223 | **2.697** (2.507 / 0.151) | **1.57×** |
+| 8 | 65,536 | 2,147.5 | **67.1 *(>48 MB L2)*** | 8.263 | **5.284** (4.859 / 0.322) | **1.56×** |
 
-Comparing `use_split_max_lb=True` (default) vs `False` on flat/moderate synthetic-Gaussian logits where the base `z > max(z) - 1` filter overflows `MAX_CAND = 1024`:
+*Even when `SCORES_BUF` spills L2 completely (`67.1 MB > 48 MB` at `B=8, S=65K`), Launch 2 stays at 6% of total time (`0.322 ms`) and exact speedup holds at **1.56×**, because `SCORES_BUF` is only `3.1%` of `K+V` bytes (`6.25%` round-trip write+read at GQA=4). Launch 1 reaches 198–235 GB/s vs SDPA's 227–260 GB/s, placing the realistic L4 speedup ceiling around **1.6–1.7×**.*
 
-| `σ` | `α` | Dense SDPA ms | `LB=False` ms (`fb_heads / max_c`) | **`LB=True` ms (`fb_heads / max_c`)** | LB Speedup |
-|---:|---:|---:|---:|---:|---:|
-| 0.3 | 1.25 | 1.176 | 5.301 (32 / 65,536) | **5.195** (32 / 65,536) | 1.02× *(full fallback)* |
-| 0.3 | 1.50 | 1.176 | 2.137 (32 / 65,384) | **2.052** (32 / 6,769) | 1.04× *(full fallback)* |
-| 0.3 | 1.75 | 1.176 | 2.113 (32 / 48,130) | **0.804** (0 / 243) | **2.63×** *(exits fallback)* |
-| 0.3 | 2.00 | 1.176 | 2.068 (32 / 20,428) | **0.782** (0 / 60) | **2.64×** *(exits fallback)* |
-| 1.0 | 1.50 | 1.177 | 1.926 (10 / 1,685) | **0.795** (0 / 103) | **2.42×** *(exits fallback)* |
-| 1.0 | 1.75 | 1.177 | 0.800 (0 / 257) | **0.773** (0 / 18) | 1.03× *(register path)* |
+### 2. Fallback-Regime & Lazy Split-Max LB Benchmark (`S=65,536, Hq=32, Hkv=8, D=128`, Cold-L2 `torch.profiler` L1 + L2)
 
-### 3. Real `Qwen/Qwen2.5-1.5B` Post-RoPE Cold-L2 Decode (`S=16,384, B=1, Hq=12, Hkv=2, D=128, alpha=1.5`)
+In-place candidate compaction + 16-bin histogram warm-start + 16-row-batched active-`V` gather + single-`log2/exp2` generic moments eliminate the old 1.1–1.4 ms uncompacted fallback penalty (Launch 2 drops **3.8×–7.8×**), while lazy `use_split_max_lb=True` adds **0.0 µs** on peaked heads:
 
-| Layer | Logit `std` `[min, max]` (med) | `max - mean` | Fallback Heads | `max_c` (`LB=T` / `F`) | Dense SDPA ms | **CertSplash-Exact ms** | Max Err vs FP64 |
-|---:|---|---|---:|---:|---:|---:|---:|
-| 2 | `[1.97, 3.55]` (2.47) | `[10.1, 16.3]` | `0 / 12` | 8 / 9 | 0.116 | **0.095** | `4.60e-4` |
-| 14 | `[2.60, 5.40]` (3.77) | `[14.3, 22.2]` | `0 / 12` | 8 / 12 | 0.110 | **0.082** | `7.41e-4` |
-| 25 | `[2.29, 3.12]` (2.77) | `[10.6, 13.8]` | `0 / 12` | 6 / 10 | 0.110 | **0.081** | `1.89e-3` |
+| `σ` | `α` | `LB` | `fb` / `max_c` (`max_act`) | Old L2 → **New L2 ms** | Old Total → **New Total ms** | vs Dense SDPA (`1.18 ms`) |
+|---:|---:|---|---|---:|---:|---:|
+| 2.5 | 1.50 | False / **True (lazy)** | `0/32` / `79` | — / **0.073 vs 0.074** | — / **0.771 vs 0.770** | **1.53× faster** *(0 µs LB tax)* |
+| 1.0 | 1.50 | False | `7/32` / `2,069` (`49`) | 1.165 → **0.182** *(6.4×)* | 1.863 → **0.879** | **1.34× faster** |
+| 1.0 | 1.50 | **True (lazy)** | `0/32` / `1,018` (`49`) | 0.081 → **0.160** | 0.780 → **0.858** | **1.38× faster** |
+| 0.3 | 1.50 | False | `32/32` / `65,381` (`296`) | 1.389 → **0.363** *(3.8×)* | 2.087 → **1.061** | **1.11× faster** |
+| 0.3 | 1.50 | **True (lazy)** | `32/32` / `6,684` (`296`) | 1.343 → **0.171** *(7.8×)* | 2.040 → **0.869** | **1.36× faster** *(2.1× faster L2 vs noLB)* |
+| 0.3 | 2.00 | False | `31/32` / `19,990` (`22`) | 1.257 → **0.202** *(6.2×)* | 1.956 → **0.900** | **1.31× faster** |
+| 0.3 | 2.00 | **True (lazy)** | `0/32` / `989` (`22`) | 0.066 → **0.112** | 0.765 → **0.809** | **1.46× faster** |
+| 0.3 | 1.25 | **True (lazy)** | `32/32` / `65,536` (`20,723`) | 4.472 → **1.596** *(2.8×)* | 5.171 → **2.295** | **1.94× slower** *(32% V rows active + `pow`)* |
+
+*Note:* Every flat-logit $\alpha \in \{1.5, 2.0\}$ full-fallback case now beats dense SDPA (`0.81–1.06 ms` vs `1.18 ms`). On extreme generic-`pow` flat heads with huge active support (`σ=0.3, α=1.25`, `20,723` active `V` rows/head), exact mode remains ~**1.94× slower** than dense SDPA (`2.30 ms` vs `1.18 ms`).
+
+### 3. Broadened Real-LLM Decode Audit (All 28 Layers of `Qwen/Qwen2.5-1.5B`, Entmax-4/3 CPT 1B, & Drop-In Quality)
+
+**A. All 28 layers (336 heads) of `Qwen/Qwen2.5-1.5B` (`Hq=12, Hkv=2, D=128`) across code, prose, and passkey retrieval (`16K–64K`), plus flatter-head probes:**
+
+| Model / Prompt | `S` | `α` | `cand` `p50/p95/p99/max` (`noLB max`) | `fb` (`noLB→lazyLB`) | `act` `p50/p99/max` | Err vs FP64 (`abs` / `rel_inf` / `rel_L2`) | `cos(em, sm)` mean | Cold-L2 `L2/L14/L25` ms (`SDPA` → `noLB` / `lazyLB`) |
+|---|---:|---:|---|---:|---|---|---:|---|
+| `Qwen2.5` code | 16K | 1.50 | `2 / 24 / 66 / 306` (`306`) | `0 → 0 / 336` | `2 / 19 / 26` | `3.91e-3 / 9.71e-4 / 5.53e-4` | 0.758 | — |
+| `Qwen2.5` prose | 16K | 1.50 | `2 / 14 / 24 / 43` (`43`) | `0 → 0 / 336` | `2 / 12 / 19` | `5.86e-3 / 1.76e-3 / 6.92e-4` | 0.700 | `0.118` → `0.087 / 0.087` (**1.35×**) |
+| `Qwen2.5` prose | 16K | 1.25 | `9 / 50 / 164 / 957` (`1,564`) | `1 → 0 / 336` | `8 / 46 / 286` | `3.74e-3 / 4.11e-4 / 2.56e-4` | 0.810 | — |
+| `Qwen2.5` prose | 16K | 2.00 | `1 / 7 / 11 / 13` (`13`) | `0 → 0 / 336` | `1 / 4 / 5` | `1.17e-2 / 3.52e-3 / 1.26e-3` | 0.622 | — |
+| `Qwen2.5` retrieval | 16K | 1.50 | `3 / 14 / 22 / 148` (`148`) | `0 → 0 / 336` | `3 / 11 / 21` | `3.91e-3 / 8.89e-4 / 5.20e-4` | 0.686 | `0.119` → `0.090 / 0.088` (**1.35×**) |
+| `Qwen2.5` prose | 32K | 1.50 | `3 / 23 / 47 / 75` (`75`) | `0 → 0 / 336` | `3 / 15 / 19` | `3.72e-3 / 4.50e-4 / 2.18e-4` | 0.630 | `0.207` → `0.154 / 0.154` (**1.34×**) |
+| `Qwen2.5` retrieval | 64K | 1.50 | `3 / 22 / 182 / 302` (`302`) | `0 → 0 / 336` | `2 / 17 / 20` | `3.91e-3 / 8.89e-4 / 5.44e-4` | 0.589 | `0.409` → `0.286 / 0.285` (**1.43×**) |
+| `Qwen2.5` `logits/2` | 64K | 1.50 | `14 / 188 / 498 / 825` | `6 → 0 / 336` | — | — | — | *(simulated flatter heads)* |
+| `Qwen2.5` `logits/4` | 64K | 1.50 | `140 / 856 / 1,473 / 3,619` | `90 → 5 / 336` | — | — | — | *(simulated flatter heads)* |
+| `entmax43-1B` CPT (`D=64`, 512h) | 16K | 4/3 | `10 / 409 / 657 / 786` (`2,805`) | `6 → 0 / 512` | `8 / 124 / 219` | `rel_L2 = 2.41e-4` | — | `std p50=1.93` *(flatter than Qwen2.5)* |
+
+**B. Drop-in Quality Caution (Unadapted Softmax-Trained `Qwen/Qwen2.5-1.5B`, 2,048-token prose, no fine-tuning):**
+
+CertSplash computes **exact** $\alpha$-entmax, which is a *different attention operator* than softmax. Dropping $\alpha \ge 1.25$ directly into an unadapted softmax-trained checkpoint degrades perplexity and shifts head outputs (`cos(em, sm) = 0.59–0.76` at $\alpha = 1.5$); production use requires entmax pretraining or continual fine-tuning:
+
+| Attention Operator | Native Softmax | Drop-in $\alpha = 1.05$ | Drop-in $\alpha = 1.10$ | Drop-in $\alpha = 1.25$ | Drop-in $\alpha = 1.50$ | Drop-in $\alpha = 2.00$ |
+|---|---:|---:|---:|---:|---:|---:|
+| Prose PPL (2,048 tok) | **3.15** | 3.22 | 3.43 | 4.15 | 5.77 | 14.81 |
+| Next-token Top-1 Agreement | 100.0% | 94.5% | 90.5% | 81.9% | 71.5% | 52.0% |
 
 ### 4. Real `Qwen/Qwen2.5-1.5B` Layer 14 Prefill & Training (`B=1, Hq=12, Hkv=2, D=128, fp16, causal, alpha=1.5`)
 

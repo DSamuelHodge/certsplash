@@ -947,25 +947,70 @@ def _splitk_exact_tau_v_kernel(
         t_lo = t_lo_filter
         t_hi = t_hi_exact
         done = tl.full((), 0, dtype=tl.int32)
+        last_n_act = tl.full((), 0, dtype=tl.int32)
         for _ in range(12):
             if done == 0:
                 a0, a1, a2 = 0.0, 0.0, 0.0
+                n_act_iter = 0
                 for st in range(0, seq_len, MAX_CAND):
                     idx_s = st + offs_c
                     in_s = idx_s < seq_len
                     s_s = tl.load(sc_base + idx_s, mask=in_s, other=-float("inf"))
                     act_s = in_s & (s_s > t)
+                    n_act_iter += tl.sum(act_s.to(tl.int32), axis=0)
                     dx_s = tl.where(act_s, s_s - t, 0.0)
                     m0, m1, m2 = _entmax_moments(dx_s, act_s, ALPHA)
                     a0 += tl.sum(m0, axis=0)
                     a1 += tl.sum(m1, axis=0)
                     a2 += tl.sum(m2, axis=0)
+                last_n_act = n_act_iter
                 t, t_lo, t_hi = safeguarded_halley_step(t, t_lo, t_hi, a0, a1, a2, ALPHA)
                 done = tl.where((tl.abs(a0 - 1.0) <= 1.0e-6) | ((t_hi - t_lo) <= 1.0e-6), 1, 0)
 
         tl.store(TAUS_OUT + req * stride_tb + head, t)
-        tl.store(DIFFUSE_FLAG + req * stride_tb + head, 1)
-        tl.store(GROUP_DIFFUSE + req * stride_gdb + kv_head, 1)
+        if last_n_act <= MAX_CAND:
+            # Moderate-support head (n_cand > MAX_CAND but active V rows <= MAX_CAND):
+            # 16-row-batched active-V gather beats full-page GQA scan (avoids reading inactive pages).
+            acc_fb = tl.zeros((HEAD_DIM,), dtype=tl.float32)
+            bt_req = BLOCK_TABLE + req * stride_btb
+            offs_v = tl.arange(0, 16)
+            for st in range(0, seq_len, MAX_CAND):
+                idx_s = st + offs_c
+                in_s = idx_s < seq_len
+                s_s = tl.load(sc_base + idx_s, mask=in_s, other=-float("inf"))
+                act_s = in_s & (s_s > t)
+                act_i = act_s.to(tl.int32)
+                n_act_tile = tl.sum(act_i, axis=0)
+                if n_act_tile > 0:
+                    dx_s = tl.where(act_s, s_s - t, 0.0)
+                    p_s = _entmax_prob(dx_s, act_s, ALPHA)
+                    act_ranks = tl.cumsum(act_i, axis=0) - 1
+                    tl.store(cs_base + act_ranks, p_s, mask=act_s)
+                    tl.store(cp_base + act_ranks, idx_s, mask=act_s)
+                    for i in range(0, n_act_tile, 16):
+                        vi = i + offs_v
+                        vm = vi < n_act_tile
+                        pos_v = tl.load(cp_base + vi, mask=vm, other=0).to(tl.int32)
+                        p_v = tl.load(cs_base + vi, mask=vm, other=0.0)
+                        logical_v = pos_v // PAGE_SIZE
+                        tok_off = pos_v - logical_v * PAGE_SIZE
+                        physical_v = tl.load(bt_req + logical_v, mask=vm, other=0).to(tl.int64)
+                        v_tile = tl.load(
+                            V_CACHE
+                            + physical_v[:, None] * stride_vb
+                            + tok_off[:, None] * stride_vt
+                            + kv_head * stride_vh
+                            + offs_d[None, :] * stride_vd,
+                            mask=vm[:, None],
+                            other=0.0,
+                        ).to(tl.float32)
+                        acc_fb += tl.sum(p_v[:, None] * v_tile, axis=0)
+            tl.store(DIFFUSE_FLAG + req * stride_tb + head, 0)
+            tl.store(OUT + req * stride_ob + head * stride_oh + offs_d, acc_fb.to(OUT.dtype.element_ty))
+        else:
+            # Truly diffuse head (active V rows > MAX_CAND): hand off to GQA Split-K V contraction.
+            tl.store(DIFFUSE_FLAG + req * stride_tb + head, 1)
+            tl.store(GROUP_DIFFUSE + req * stride_gdb + kv_head, 1)
 
 
 @triton.jit
@@ -1201,7 +1246,7 @@ def certsplash_decode(
         append_cache: Whether to append k_new/v_new first.
         return_stats: If True, returns (out, stats_dict).
     """
-    if append_cache and k_new is not None and v_new is not None:
+    if append_cache and k_new is not None and (kv_cache.shared_kv or v_new is not None):
         kv_cache.append(k_new, v_new)
 
     q_4d = q.ndim == 4

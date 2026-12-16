@@ -25,11 +25,12 @@ DEFAULT_SLACK_PAGES = 64
 class CertPagedKVCache:
     """Paged KV cache with unified Box ∩ Sphere + Gaussian per-page metadata."""
 
-    def __init__(self, page_size: int = 16, max_seq_len: Optional[int] = None):
+    def __init__(self, page_size: int = 16, max_seq_len: Optional[int] = None, *, shared_kv: bool = False):
         if page_size < 1 or (page_size & (page_size - 1)) != 0:
             raise ValueError("page_size must be a positive power of two")
         self.page_size = page_size
         self.requested_max_seq_len = max_seq_len
+        self.shared_kv = bool(shared_kv)
         self.kv: Optional[torch.Tensor] = None
         self.block_table: Optional[torch.Tensor] = None
         self.seq_lens: Optional[torch.Tensor] = None
@@ -100,12 +101,13 @@ class CertPagedKVCache:
 
     @property
     def v_cache(self) -> torch.Tensor:
-        return self.kv[1]
+        return self.kv[0] if self.shared_kv else self.kv[1]
 
     def _allocate(self, batch: int, heads: int, dim: int, dtype: torch.dtype, device: torch.device, max_pages: int):
         ps = self.page_size
         num_blocks = batch * max_pages
-        self.kv = torch.zeros((2, num_blocks, ps, heads, dim), dtype=dtype, device=device)
+        n_slots = 1 if self.shared_kv else 2
+        self.kv = torch.zeros((n_slots, num_blocks, ps, heads, dim), dtype=dtype, device=device)
         rows = torch.arange(batch, device=device, dtype=torch.int32)
         cols = torch.arange(max_pages, device=device, dtype=torch.int32)
         self.block_table = (rows[:, None] * max_pages + cols[None, :]).contiguous()
@@ -127,8 +129,9 @@ class CertPagedKVCache:
         batch, heads, dim = self.batch, self.num_kv_heads, self.head_dim
         self._allocate(batch, heads, dim, self.kv.dtype, self.kv.device, new_pages)
         ps = self.page_size
-        self.kv.view(2, batch, new_pages, ps, heads, dim)[:, :, :old_pages].copy_(
-            old[0].view(2, batch, old_pages, ps, heads, dim)
+        n_slots = 1 if self.shared_kv else 2
+        self.kv.view(n_slots, batch, new_pages, ps, heads, dim)[:, :, :old_pages].copy_(
+            old[0].view(n_slots, batch, old_pages, ps, heads, dim)
         )
         for dst, src in zip(
             (self.k_center, self.k_halfw, self.k_mean, self.k_std),
@@ -145,11 +148,16 @@ class CertPagedKVCache:
     def initialize(
         self,
         k: torch.Tensor,
-        v: torch.Tensor,
+        v: Optional[torch.Tensor] = None,
         seq_lens: Optional[Sequence[int]] = None,
     ) -> None:
-        """Load prefill K, V of shape [B, H_kv, S, D] and build all page metadata in 1 kernel."""
-        assert k.ndim == 4 and k.shape == v.shape
+        """Load prefill K, V of shape [B, H_kv, S, D] (v optional when shared_kv=True) and build page metadata."""
+        if self.shared_kv:
+            assert k.ndim == 4
+            srcs = (k,)
+        else:
+            assert v is not None and k.ndim == 4 and k.shape == v.shape
+            srcs = (k, v)
         batch, heads, seq, dim = k.shape
         if seq_lens is None:
             lens = [seq] * batch
@@ -169,8 +177,9 @@ class CertPagedKVCache:
         positions = torch.arange(pages * ps, device=k.device)
         lens_dev = torch.tensor(lens, device=k.device, dtype=torch.int64)
         valid = positions[None, :] < lens_dev[:, None]
-        view = self.kv.view(2, batch, capacity, ps, heads, dim)
-        for idx, src in enumerate((k, v)):
+        n_slots = 1 if self.shared_kv else 2
+        view = self.kv.view(n_slots, batch, capacity, ps, heads, dim)
+        for idx, src in enumerate(srcs):
             padded = src.new_zeros((batch, pages * ps, heads, dim))
             padded[:, :seq] = src.transpose(1, 2)
             padded.mul_(valid[:, :, None, None].to(src.dtype))
@@ -188,15 +197,18 @@ class CertPagedKVCache:
             self.k_center, self.k_halfw, self.k_mean, self.k_std, self.k_radius,
         )
 
-    def append(self, k_new: torch.Tensor, v_new: torch.Tensor, *, update_metadata: bool = True) -> None:
+    def append(self, k_new: torch.Tensor, v_new: Optional[torch.Tensor] = None, *, update_metadata: bool = True) -> None:
         """Append 1 token per batch item ([B, H_kv, 1, D]) with zero host-device sync.
 
+        When `shared_kv=True`, `v_new` is optional (only `K_CACHE` is written).
         When capacity is preallocated via `max_seq_len`, this method performs no host syncs
         or dynamic allocations and is fully CUDA-Graph capturable. If CUDA-Graph replays push
         any sequence past `capacity_tokens`, writes are dropped cleanly, `seq_lens` is clamped,
         and `overflow_flag` is set to 1 (checked by `sync_host()`).
         """
         assert self.kv is not None
+        if not self.shared_kv:
+            assert v_new is not None
         capturing = k_new.is_cuda and torch.cuda.is_current_stream_capturing()
         if not capturing:
             needed = (self.max_seq_len + 1 + self.page_size - 1) // self.page_size
@@ -206,7 +218,7 @@ class CertPagedKVCache:
         max_cap_tokens = self.max_pages * self.page_size
         paged_append_and_refresh(
             k_new,
-            v_new,
+            k_new if self.shared_kv else v_new,
             self.k_cache,
             self.v_cache,
             self.block_table,
@@ -219,6 +231,7 @@ class CertPagedKVCache:
             self.k_radius,
             max_cap_tokens,
             update_metadata=update_metadata,
+            shared_kv=self.shared_kv,
         )
         # Clamp seq_lens at capacity so overflowed graph replays never exceed allocated pages
         torch.minimum(self.seq_lens + 1, self._max_cap_t, out=self.seq_lens)
@@ -230,10 +243,11 @@ class CertPagedKVCache:
         batch, heads, dim, ps = self.batch, self.num_kv_heads, self.head_dim, self.page_size
         seq = self.max_seq_len
         pages = (seq + ps - 1) // ps
-        view = self.kv.view(2, batch, self.max_pages, ps, heads, dim)
-        dense = view[:, :, :pages].reshape(2, batch, pages * ps, heads, dim)
+        n_slots = 1 if self.shared_kv else 2
+        view = self.kv.view(n_slots, batch, self.max_pages, ps, heads, dim)
+        dense = view[:, :, :pages].reshape(n_slots, batch, pages * ps, heads, dim)
         dense = dense[:, :, :seq].transpose(2, 3).clone()
         positions = torch.arange(seq, device=dense.device)
         valid = positions[None, :] < self.seq_lens.to(torch.int64)[:, None]
         dense.mul_(valid[None, :, None, :, None].to(dense.dtype))
-        return dense[0], dense[1]
+        return (dense[0], dense[0]) if self.shared_kv else (dense[0], dense[1])

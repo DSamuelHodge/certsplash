@@ -293,6 +293,7 @@ def _paged_append_and_refresh_kernel(
     PAGE_SIZE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     UPDATE_METADATA: tl.constexpr,
+    SHARED_KV: tl.constexpr,
 ):
     """Zero-sync fixed-grid (B, H_kv) fused append + overflow guard + conditional metadata refresh.
 
@@ -314,15 +315,16 @@ def _paged_append_and_refresh_kernel(
 
     offs_d = tl.arange(0, HEAD_DIM)
     k_val = tl.load(K_NEW + b * stride_knb + h * stride_knh + offs_d)
-    v_val = tl.load(V_NEW + b * stride_vnb + h * stride_vnh + offs_d)
     tl.store(
         K_CACHE + phys * stride_kb + tok_idx * stride_kt + h * stride_kh + offs_d * stride_kd,
         k_val,
     )
-    tl.store(
-        V_CACHE + phys * stride_vb + tok_idx * stride_vt + h * stride_vh + offs_d * stride_vd,
-        v_val,
-    )
+    if not SHARED_KV:
+        v_val = tl.load(V_NEW + b * stride_vnb + h * stride_vnh + offs_d)
+        tl.store(
+            V_CACHE + phys * stride_vb + tok_idx * stride_vt + h * stride_vh + offs_d * stride_vd,
+            v_val,
+        )
 
     if UPDATE_METADATA and (tok_idx == (PAGE_SIZE - 1)):
         offs_t = tl.arange(0, PAGE_SIZE)
@@ -371,13 +373,14 @@ def paged_append_and_refresh(
     max_cap_tokens: int,
     *,
     update_metadata: bool = True,
+    shared_kv: bool = False,
 ) -> None:
     """Zero-sync, overflow-safe, CUDA-Graphable fused append + conditional metadata refresh."""
     batch, n_kv_heads, _, head_dim = k_new.shape
     if batch == 0:
         return
     k3 = k_new[:, :, 0, :].contiguous()
-    v3 = v_new[:, :, 0, :].contiguous()
+    v3 = k3 if shared_kv else v_new[:, :, 0, :].contiguous()
     page_size = k_cache.shape[1]
     grid = (batch, n_kv_heads)
     _paged_append_and_refresh_kernel[grid](
@@ -414,5 +417,6 @@ def paged_append_and_refresh(
         PAGE_SIZE=page_size,
         HEAD_DIM=head_dim,
         UPDATE_METADATA=bool(update_metadata),
+        SHARED_KV=bool(shared_kv),
         num_warps=4,
     )

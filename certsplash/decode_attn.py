@@ -672,7 +672,6 @@ def _splitk_exact_k_scan_kernel(
     if split_id == 0:
         tl.store(GROUP_DIFFUSE + req * stride_gdb + kv_head, 0)
 
-    input_dtype = Q.dtype.element_ty
     scale_z: tl.constexpr = (ALPHA - 1.0) * sm_scale
 
     seq_len = tl.load(SEQ_LENS + req).to(tl.int32)
@@ -1153,9 +1152,8 @@ def _splitk_exact_diffuse_reduce_kernel(
 
 @triton.jit
 def _splitk_cert_q8_k_scan_kernel(
-    Q,
-    H_SIGN,
-    K_QMEAN,
+    Q_ROT,
+    Q_MU_Z,
     K_Q8,
     K_QSCALE,
     K_QRES,
@@ -1170,7 +1168,6 @@ def _splitk_cert_q8_k_scan_kernel(
     stride_qb,
     stride_qh,
     stride_qmb,
-    stride_qmh,
     stride_q8b,
     stride_q8h,
     stride_q8t,
@@ -1209,7 +1206,6 @@ def _splitk_cert_q8_k_scan_kernel(
     if split_id == 0:
         tl.store(GROUP_DIFFUSE + req * stride_gdb + kv_head, 0)
 
-    input_dtype = Q.dtype.element_ty
     scale_z: tl.constexpr = (ALPHA - 1.0) * sm_scale
 
     seq_len = tl.load(SEQ_LENS + req).to(tl.int32)
@@ -1228,27 +1224,12 @@ def _splitk_cert_q8_k_scan_kernel(
     m_lo_local = tl.full((G_PAD,), -float("inf"), dtype=tl.float32)
 
     if p_start < p_end:
-        # Exact orthogonal Walsh-Hadamard rotation q_rot = (q @ H_SIGN) / sqrt(HEAD_DIM)
-        # + exact scalar bias q_mu_z = scale_z * (q . k_qmean) for mean-centered keys.
-        q_rot = tl.zeros((G_PAD, HEAD_DIM), dtype=tl.float32)
-        q_mu = tl.zeros((G_PAD,), dtype=tl.float32)
-        offs_k32 = tl.arange(0, 32)
-        for k0 in tl.static_range(0, HEAD_DIM, 32):
-            q_chunk = tl.load(
-                Q + req * stride_qb + q_heads[:, None] * stride_qh + (k0 + offs_k32)[None, :],
-                mask=g_mask[:, None],
-                other=0.0,
-            ).to(tl.float32)
-            mu_chunk = tl.load(
-                K_QMEAN + req * stride_qmb + kv_head * stride_qmh + (k0 + offs_k32),
-            ).to(tl.float32)
-            q_mu += tl.sum(q_chunk * mu_chunk[None, :], axis=1)
-            h_chunk = tl.load(
-                H_SIGN + (k0 + offs_k32)[:, None] * HEAD_DIM + offs_d[None, :],
-            ).to(tl.float32)
-            q_rot += tl.dot(q_chunk, h_chunk, input_precision="ieee")
-        q_mu_z = q_mu * scale_z
-        q_f32 = q_rot * sm_scale
+        q_f32 = tl.load(
+            Q_ROT + req * stride_qb + q_heads[:, None] * stride_qh + offs_d[None, :],
+            mask=g_mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        q_mu_z = tl.load(Q_MU_Z + req * stride_qmb + q_heads, mask=g_mask, other=0.0).to(tl.float32)
         q_amax = tl.max(tl.abs(q_f32), axis=1)
         q_has_nz = q_amax > 0.0
         q_sc = tl.where(q_has_nz, q_amax * (1.0 / 127.0), 0.0)
@@ -1797,11 +1778,20 @@ def certsplash_decode(
             if mode == "exact_q8":
                 if not kv_cache.quantize_k or kv_cache.k_q8 is None:
                     raise ValueError("mode='exact_q8' requires CertPagedKVCache(..., quantize_k=True)")
+                # Pre-rotate Q and compute exact mean-centering scalar bias outside Launch 1
+                # so the INT8 Tensor Core scan kernel keeps minimal register pressure & full SM occupancy.
                 h_sign = get_hadamard_sign_matrix(D, q3.device)
+                q_f32 = q3.float()
+                q_rot = (torch.matmul(q_f32, h_sign.float()) * sm_scale).contiguous()
+                q_mu_z = (
+                    (q_f32.view(B, H_kv, GROUP_SIZE, D) * kv_cache.k_qmean[:, :, None, :])
+                    .sum(dim=-1)
+                    .reshape(B, H_q)
+                    * ((float(alpha) - 1.0) * sm_scale)
+                ).contiguous()
                 _splitk_cert_q8_k_scan_kernel[(B, H_kv, num_splits)](
-                    q3,
-                    h_sign,
-                    kv_cache.k_qmean,
+                    q_rot,
+                    q_mu_z,
                     kv_cache.k_q8,
                     kv_cache.k_qscale,
                     kv_cache.k_qres,
@@ -1813,8 +1803,8 @@ def certsplash_decode(
                     ws["page_ub"],
                     ws["split_max"],
                     ws["group_diffuse"],
-                    stride_qb=q3.stride(0), stride_qh=q3.stride(1),
-                    stride_qmb=kv_cache.k_qmean.stride(0), stride_qmh=kv_cache.k_qmean.stride(1),
+                    stride_qb=q_rot.stride(0), stride_qh=q_rot.stride(1),
+                    stride_qmb=q_mu_z.stride(0),
                     stride_q8b=kv_cache.k_q8.stride(0), stride_q8h=kv_cache.k_q8.stride(1),
                     stride_q8t=kv_cache.k_q8.stride(2), stride_q8d=kv_cache.k_q8.stride(3),
                     stride_qsb=kv_cache.k_qscale.stride(0), stride_qsh=kv_cache.k_qscale.stride(1),

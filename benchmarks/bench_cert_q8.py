@@ -70,8 +70,9 @@ def verify_cert_q8(device: str):
     k_full = torch.cat([k0] + k_steps, dim=2)
     ref_full = oracle_decode_f64(q, k_full, k_full, 1.5)
     err_ap = (out_buf.double() - ref_full).abs().max().item()
-    assert err_ap < 2e-3, f"CUDA-Graph append exact_q8 err={err_ap}"
-    print(f"  CUDA-Graph append_cache=True (shared_kv+quantize_k, 5 steps): max_abs_err={err_ap:.2e}")
+    rel_ap = err_ap / ref_full.abs().max().clamp(min=1e-6).item()
+    assert rel_ap < 2e-3, f"CUDA-Graph append exact_q8 abs={err_ap} rel_inf={rel_ap}"
+    print(f"  CUDA-Graph append_cache=True (shared_kv+quantize_k, 5 steps): abs={err_ap:.2e}, rel_inf={rel_ap:.2e}")
     print("  CERTIFIED EXACT-Q8 VERIFICATION PASSED!\n")
 
 

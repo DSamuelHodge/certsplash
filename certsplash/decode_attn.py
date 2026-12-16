@@ -33,7 +33,7 @@ import triton
 import triton.language as tl
 
 from .entmax_ops import _entmax_moments, _entmax_prob, safeguarded_halley_step
-from .kv_cache import CertPagedKVCache
+from .kv_cache import CertPagedKVCache, get_hadamard_sign_matrix
 
 
 @triton.jit
@@ -1154,6 +1154,7 @@ def _splitk_exact_diffuse_reduce_kernel(
 @triton.jit
 def _splitk_cert_q8_k_scan_kernel(
     Q,
+    H_SIGN,
     K_Q8,
     K_QSCALE,
     K_QRES,
@@ -1224,11 +1225,21 @@ def _splitk_cert_q8_k_scan_kernel(
     m_lo_local = tl.full((G_PAD,), -float("inf"), dtype=tl.float32)
 
     if p_start < p_end:
-        q_f32 = tl.load(
-            Q + req * stride_qb + q_heads[:, None] * stride_qh + offs_d[None, :],
-            mask=g_mask[:, None],
-            other=0.0,
-        ).to(tl.float32)
+        # Exact orthogonal Walsh-Hadamard rotation q_rot = (q @ H_SIGN) / sqrt(HEAD_DIM).
+        # Spreads LLM channel outliers across all D dims before INT8 quantization (0 inner-loop cost).
+        q_rot = tl.zeros((G_PAD, HEAD_DIM), dtype=tl.float32)
+        offs_k32 = tl.arange(0, 32)
+        for k0 in tl.static_range(0, HEAD_DIM, 32):
+            q_chunk = tl.load(
+                Q + req * stride_qb + q_heads[:, None] * stride_qh + (k0 + offs_k32)[None, :],
+                mask=g_mask[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            h_chunk = tl.load(
+                H_SIGN + (k0 + offs_k32)[:, None] * HEAD_DIM + offs_d[None, :],
+            ).to(tl.float32)
+            q_rot += tl.dot(q_chunk, h_chunk, input_precision="ieee")
+        q_f32 = q_rot * sm_scale
         q_amax = tl.max(tl.abs(q_f32), axis=1)
         q_has_nz = q_amax > 0.0
         q_sc = tl.where(q_has_nz, q_amax * (1.0 / 127.0), 0.0)
@@ -1777,8 +1788,10 @@ def certsplash_decode(
             if mode == "exact_q8":
                 if not kv_cache.quantize_k or kv_cache.k_q8 is None:
                     raise ValueError("mode='exact_q8' requires CertPagedKVCache(..., quantize_k=True)")
+                h_sign = get_hadamard_sign_matrix(D, q3.device)
                 _splitk_cert_q8_k_scan_kernel[(B, H_kv, num_splits)](
                     q3,
+                    h_sign,
                     kv_cache.k_q8,
                     kv_cache.k_qscale,
                     kv_cache.k_qres,

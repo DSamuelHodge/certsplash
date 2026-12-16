@@ -13,6 +13,7 @@ Per-physical-block metadata (refreshed in 1 fused Triton kernel):
     k_radius    [num_blocks, H_kv]    fp32           max_i ||k_i - mean||_2
 """
 
+import math
 from typing import Optional, Sequence
 
 import torch
@@ -20,6 +21,26 @@ import torch
 from .metadata import paged_append_and_refresh, refresh_paged_metadata
 
 DEFAULT_SLACK_PAGES = 64
+_HADAMARD_CACHE: dict[tuple[int, torch.device], torch.Tensor] = {}
+
+
+def get_hadamard_sign_matrix(dim: int, device: torch.device) -> torch.Tensor:
+    """Return cached [dim, dim] float16 Sylvester Hadamard sign matrix (exact +/-1.0).
+
+    Dividing by sqrt(dim) gives an exact orthogonal matrix H (H^T H = I) that spreads
+    LLM channel outliers uniformly across all head dimensions prior to INT8 quantization.
+    """
+    if dim < 1 or (dim & (dim - 1)) != 0:
+        raise ValueError(f"Hadamard rotation requires power-of-two head_dim, got {dim}")
+    key = (dim, device)
+    h = _HADAMARD_CACHE.get(key)
+    if h is None:
+        m = torch.tensor([[1.0]], dtype=torch.float32)
+        while m.shape[0] < dim:
+            m = torch.cat([torch.cat([m, m], dim=1), torch.cat([m, -m], dim=1)], dim=0)
+        h = m.to(device=device, dtype=torch.float16).contiguous()
+        _HADAMARD_CACHE[key] = h
+    return h
 
 
 class CertPagedKVCache:
@@ -247,20 +268,22 @@ class CertPagedKVCache:
             self._quantize_k_pages(batch, pages, ps, heads, dim)
 
     def _quantize_k_pages(self, batch: int, pages: int, ps: int, heads: int, dim: int) -> None:
-        """Populate contiguous HND per-token INT8 shadow cache + exact L2 residual norms for Certified Exact-Q8."""
+        """Populate Hadamard-rotated contiguous HND per-token INT8 shadow cache + exact L2 residual norms."""
         k_live = (
             self.k_cache.view(batch, self.max_pages, ps, heads, dim)[:, :pages]
             .permute(0, 1, 3, 2, 4)
             .float()
         )
-        amax = k_live.abs().amax(dim=-1)
+        h_sign = get_hadamard_sign_matrix(dim, self.k_cache.device)
+        k_rot = torch.matmul(k_live, h_sign.float()) * (1.0 / math.sqrt(dim))
+        amax = k_rot.abs().amax(dim=-1)
         scale = torch.where(amax > 0.0, amax / 127.0, torch.zeros_like(amax))
         inv_scale = torch.where(amax > 0.0, 127.0 / amax.clamp(min=1.0e-30), torch.zeros_like(amax))
-        q8 = torch.floor(k_live * inv_scale.unsqueeze(-1) + 0.5).clamp(-127.0, 127.0).to(torch.int8)
+        q8 = torch.floor(k_rot * inv_scale.unsqueeze(-1) + 0.5).clamp(-127.0, 127.0).to(torch.int8)
         scale_h = scale.half()
         deq = q8.float() * scale_h.float().unsqueeze(-1)
-        res = (k_live - deq).norm(dim=-1) * 1.005 + 2.0e-4
-        knorm = k_live.norm(dim=-1) * 1.002 + 1.0e-4
+        res = (k_rot - deq).norm(dim=-1) * 1.005 + 2.0e-4
+        knorm = k_rot.norm(dim=-1) * 1.002 + 1.0e-4
         self.k_q8.view(batch, self.max_pages, heads, ps, dim)[:, :pages].copy_(q8)
         self.k_qscale.view(batch, self.max_pages, heads, ps)[:, :pages].copy_(scale_h)
         self.k_qres.view(batch, self.max_pages, heads, ps)[:, :pages].copy_(res.half())
@@ -305,6 +328,7 @@ class CertPagedKVCache:
             k_qscale=self.k_qscale,
             k_qres=self.k_qres,
             k_qnorm=self.k_qnorm,
+            h_sign=get_hadamard_sign_matrix(self.head_dim, k_new.device) if self.quantize_k else None,
         )
         # Clamp seq_lens at capacity so overflowed graph replays never exceed allocated pages
         torch.minimum(self.seq_lens + 1, self._max_cap_t, out=self.seq_lens)

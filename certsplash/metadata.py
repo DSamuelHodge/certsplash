@@ -15,6 +15,7 @@ Combined with the Cauchy-Schwarz Sphere bound:
 the tightened upper bound U(q, B_j) = min(U_box, U_sphere) is provably >= max_{i in B_j} q @ k_i.
 """
 
+import math
 from dataclasses import dataclass
 from typing import Optional
 
@@ -262,6 +263,7 @@ def refresh_paged_metadata(
 def _paged_append_and_refresh_kernel(
     K_NEW,
     V_NEW,
+    K_ROT_NEW,
     K_CACHE,
     V_CACHE,
     K_Q8,
@@ -281,6 +283,8 @@ def _paged_append_and_refresh_kernel(
     stride_knh,
     stride_vnb,
     stride_vnh,
+    stride_krb,
+    stride_krh,
     stride_kb,
     stride_kt,
     stride_kh,
@@ -338,7 +342,7 @@ def _paged_append_and_refresh_kernel(
         )
 
     if QUANTIZE_K:
-        kf = k_val.to(tl.float32)
+        kf = tl.load(K_ROT_NEW + b * stride_krb + h * stride_krh + offs_d).to(tl.float32)
         amax = tl.max(tl.abs(kf), axis=0)
         has_nz = amax > 0.0
         scale = tl.where(has_nz, amax * (1.0 / 127.0), 0.0)
@@ -409,6 +413,7 @@ def paged_append_and_refresh(
     k_qscale: Optional[torch.Tensor] = None,
     k_qres: Optional[torch.Tensor] = None,
     k_qnorm: Optional[torch.Tensor] = None,
+    h_sign: Optional[torch.Tensor] = None,
 ) -> None:
     """Zero-sync, overflow-safe, CUDA-Graphable fused append + conditional metadata refresh."""
     batch, n_kv_heads, _, head_dim = k_new.shape
@@ -417,6 +422,10 @@ def paged_append_and_refresh(
     k3 = k_new[:, :, 0, :].contiguous()
     v3 = k3 if shared_kv else v_new[:, :, 0, :].contiguous()
     quantize_k = k_q8 is not None and k_qscale is not None and k_qres is not None and k_qnorm is not None
+    if quantize_k and h_sign is not None:
+        k_rot3 = (torch.matmul(k3.float(), h_sign.float()) * (1.0 / math.sqrt(head_dim))).contiguous()
+    else:
+        k_rot3 = k3
     q8_t = k_q8 if quantize_k else k_cache
     qs_t = k_qscale if quantize_k else k_radius
     qr_t = k_qres if quantize_k else k_radius
@@ -426,6 +435,7 @@ def paged_append_and_refresh(
     _paged_append_and_refresh_kernel[grid](
         k3,
         v3,
+        k_rot3,
         k_cache,
         v_cache,
         q8_t,
@@ -445,6 +455,8 @@ def paged_append_and_refresh(
         k3.stride(1),
         v3.stride(0),
         v3.stride(1),
+        k_rot3.stride(0),
+        k_rot3.stride(1),
         k_cache.stride(0),
         k_cache.stride(1),
         k_cache.stride(2),

@@ -264,6 +264,9 @@ def _paged_append_and_refresh_kernel(
     V_NEW,
     K_CACHE,
     V_CACHE,
+    K_Q8,
+    K_QSCALE,
+    K_QRES,
     BLOCK_TABLE,
     SEQ_LENS,
     OVERFLOW_FLAG,
@@ -285,6 +288,12 @@ def _paged_append_and_refresh_kernel(
     stride_vt,
     stride_vh,
     stride_vd,
+    stride_q8b,
+    stride_q8t,
+    stride_q8h,
+    stride_q8d,
+    stride_qsb,
+    stride_qst,
     stride_btb,
     stride_mb,
     stride_mh,
@@ -294,6 +303,7 @@ def _paged_append_and_refresh_kernel(
     HEAD_DIM: tl.constexpr,
     UPDATE_METADATA: tl.constexpr,
     SHARED_KV: tl.constexpr,
+    QUANTIZE_K: tl.constexpr,
 ):
     """Zero-sync fixed-grid (B, H_kv) fused append + overflow guard + conditional metadata refresh.
 
@@ -325,6 +335,24 @@ def _paged_append_and_refresh_kernel(
             V_CACHE + phys * stride_vb + tok_idx * stride_vt + h * stride_vh + offs_d * stride_vd,
             v_val,
         )
+
+    if QUANTIZE_K:
+        kf = k_val.to(tl.float32)
+        amax = tl.max(tl.abs(kf), axis=0)
+        has_nz = amax > 0.0
+        scale = tl.where(has_nz, amax * (1.0 / 127.0), 0.0)
+        inv_scale = tl.where(has_nz, 127.0 / tl.maximum(amax, 1.0e-30), 0.0)
+        q_f = tl.minimum(tl.maximum(tl.floor(kf * inv_scale + 0.5), -127.0), 127.0)
+        q_i8 = q_f.to(tl.int8)
+        scale_h = scale.to(K_QSCALE.dtype.element_ty)
+        diff_q = kf - q_i8.to(tl.float32) * scale_h.to(tl.float32)
+        res = tl.sqrt(tl.sum(diff_q * diff_q, axis=0)) * 1.005 + 2.0e-4
+        tl.store(
+            K_Q8 + phys * stride_q8b + tok_idx * stride_q8t + h * stride_q8h + offs_d * stride_q8d,
+            q_i8,
+        )
+        tl.store(K_QSCALE + phys * stride_qsb + tok_idx * stride_qst + h, scale_h)
+        tl.store(K_QRES + phys * stride_qsb + tok_idx * stride_qst + h, res.to(K_QRES.dtype.element_ty))
 
     if UPDATE_METADATA and (tok_idx == (PAGE_SIZE - 1)):
         offs_t = tl.arange(0, PAGE_SIZE)
@@ -374,6 +402,9 @@ def paged_append_and_refresh(
     *,
     update_metadata: bool = True,
     shared_kv: bool = False,
+    k_q8: Optional[torch.Tensor] = None,
+    k_qscale: Optional[torch.Tensor] = None,
+    k_qres: Optional[torch.Tensor] = None,
 ) -> None:
     """Zero-sync, overflow-safe, CUDA-Graphable fused append + conditional metadata refresh."""
     batch, n_kv_heads, _, head_dim = k_new.shape
@@ -381,6 +412,10 @@ def paged_append_and_refresh(
         return
     k3 = k_new[:, :, 0, :].contiguous()
     v3 = k3 if shared_kv else v_new[:, :, 0, :].contiguous()
+    quantize_k = k_q8 is not None and k_qscale is not None and k_qres is not None
+    q8_t = k_q8 if quantize_k else k_cache
+    qs_t = k_qscale if quantize_k else k_radius
+    qr_t = k_qres if quantize_k else k_radius
     page_size = k_cache.shape[1]
     grid = (batch, n_kv_heads)
     _paged_append_and_refresh_kernel[grid](
@@ -388,6 +423,9 @@ def paged_append_and_refresh(
         v3,
         k_cache,
         v_cache,
+        q8_t,
+        qs_t,
+        qr_t,
         block_table,
         seq_lens,
         overflow_flag,
@@ -409,6 +447,12 @@ def paged_append_and_refresh(
         v_cache.stride(1),
         v_cache.stride(2),
         v_cache.stride(3),
+        q8_t.stride(0),
+        q8_t.stride(1),
+        q8_t.stride(2),
+        q8_t.stride(3),
+        qs_t.stride(0),
+        qs_t.stride(1) if quantize_k else 0,
         block_table.stride(0),
         k_center.stride(0),
         k_center.stride(1),
@@ -418,5 +462,6 @@ def paged_append_and_refresh(
         HEAD_DIM=head_dim,
         UPDATE_METADATA=bool(update_metadata),
         SHARED_KV=bool(shared_kv),
+        QUANTIZE_K=bool(quantize_k),
         num_warps=4,
     )

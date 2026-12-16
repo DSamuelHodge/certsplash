@@ -1151,6 +1151,442 @@ def _splitk_exact_diffuse_reduce_kernel(
     tl.store(OUT + req * stride_ob + head * stride_oh + offs_d, acc.to(OUT.dtype.element_ty))
 
 
+@triton.jit
+def _splitk_cert_q8_k_scan_kernel(
+    Q,
+    K_Q8,
+    K_QSCALE,
+    K_QRES,
+    BLOCK_TABLE,
+    SEQ_LENS,
+    SLOPES,
+    SCORES_BUF,
+    PAGE_MAX,
+    SPLIT_MAX,
+    GROUP_DIFFUSE,
+    stride_qb,
+    stride_qh,
+    stride_q8b,
+    stride_q8t,
+    stride_q8h,
+    stride_q8d,
+    stride_qsb,
+    stride_qst,
+    stride_btb,
+    stride_scb,
+    stride_sch,
+    stride_pmb,
+    stride_pmh,
+    stride_smb,
+    stride_smh,
+    stride_gdb,
+    sm_scale: tl.constexpr,
+    ALPHA: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    G_PAD: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+    HAS_ALIBI: tl.constexpr,
+):
+    """Certified Exact-Q8 Stage 1: Scan INT8 K (0.5x FP16 HBM) with provable Cauchy-Schwarz bounds.
+
+    Computes for every token j:
+      z_hat = (alpha - 1) * (q . (s_j * k_q8_j) / sqrt(d) [+ alibi])
+      delta = (alpha - 1) * ||q||_2 * ||k_j - s_j * k_q8_j||_2 / sqrt(d)
+    Stores z_hi = z_hat + delta (>= z_j) into SCORES_BUF and max(z_hat - delta) (<= max z_j)
+    into SPLIT_MAX, giving a 100% mathematically sound candidate superset at half the K bandwidth!
+    """
+    req = tl.program_id(0)
+    kv_head = tl.program_id(1)
+    split_id = tl.program_id(2)
+
+    if split_id == 0:
+        tl.store(GROUP_DIFFUSE + req * stride_gdb + kv_head, 0)
+
+    input_dtype = Q.dtype.element_ty
+    scale_z: tl.constexpr = (ALPHA - 1.0) * sm_scale
+
+    seq_len = tl.load(SEQ_LENS + req).to(tl.int32)
+    q_pos = seq_len - 1
+    n_pages_req = tl.cdiv(seq_len, PAGE_SIZE)
+    pages_per_split = tl.cdiv(n_pages_req, NUM_SPLITS)
+    p_start = split_id * pages_per_split
+    p_end = tl.minimum(p_start + pages_per_split, n_pages_req)
+
+    offs_g = tl.arange(0, G_PAD)
+    g_mask = offs_g < GROUP_SIZE
+    q_heads = kv_head * GROUP_SIZE + offs_g
+    offs_d = tl.arange(0, HEAD_DIM)
+    offs_p = tl.arange(0, PAGE_SIZE)
+
+    m_lo_local = tl.full((G_PAD,), -float("inf"), dtype=tl.float32)
+
+    if p_start < p_end:
+        q_raw = tl.load(
+            Q + req * stride_qb + q_heads[:, None] * stride_qh + offs_d[None, :],
+            mask=g_mask[:, None],
+            other=0.0,
+        )
+        q_in = q_raw.to(input_dtype)
+        q_f32 = q_raw.to(tl.float32)
+        q_norm = tl.sqrt(tl.sum(q_f32 * q_f32, axis=1)) * scale_z
+
+        slopes_z = tl.zeros((G_PAD,), dtype=tl.float32)
+        if HAS_ALIBI:
+            slopes_z = tl.load(SLOPES + q_heads, mask=g_mask, other=0.0).to(tl.float32) * (ALPHA - 1.0)
+
+        sc_req_base = SCORES_BUF + req * stride_scb
+        pm_req_base = PAGE_MAX + req * stride_pmb
+        bt_req_base = BLOCK_TABLE + req * stride_btb
+
+        for p in range(p_start, p_end):
+            pos = p * PAGE_SIZE + offs_p
+            tok_valid = pos < seq_len
+            physical = tl.load(bt_req_base + p).to(tl.int64)
+
+            k_q8 = tl.load(
+                K_Q8
+                + physical * stride_q8b
+                + offs_p[:, None] * stride_q8t
+                + kv_head * stride_q8h
+                + offs_d[None, :] * stride_q8d,
+                mask=tok_valid[:, None],
+                other=0,
+            )
+            k_sc = tl.load(
+                K_QSCALE + physical * stride_qsb + offs_p * stride_qst + kv_head,
+                mask=tok_valid,
+                other=0.0,
+            ).to(tl.float32)
+            k_rs = tl.load(
+                K_QRES + physical * stride_qsb + offs_p * stride_qst + kv_head,
+                mask=tok_valid,
+                other=0.0,
+            ).to(tl.float32)
+
+            k_f16 = k_q8.to(input_dtype)
+            if PAGE_SIZE >= 16:
+                raw_dot = tl.dot(q_in, tl.trans(k_f16))
+            else:
+                raw_dot = tl.sum(q_f32[:, None, :] * k_q8.to(tl.float32)[None, :, :], axis=2)
+
+            z_hat = raw_dot * (k_sc[None, :] * scale_z)
+            if HAS_ALIBI:
+                z_hat = z_hat + slopes_z[:, None] * (pos[None, :] - q_pos).to(tl.float32)
+            delta = q_norm[:, None] * k_rs[None, :]
+            z_hi = tl.where(tok_valid[None, :], z_hat + delta, -float("inf"))
+            z_lo = tl.where(tok_valid[None, :], z_hat - delta, -float("inf"))
+
+            tl.store(
+                sc_req_base + q_heads[:, None] * stride_sch + pos[None, :],
+                z_hi,
+                mask=g_mask[:, None] & tok_valid[None, :],
+            )
+            p_max_hi = tl.max(z_hi, axis=1)
+            tl.store(pm_req_base + q_heads * stride_pmh + p, p_max_hi, mask=g_mask)
+            m_lo_local = tl.maximum(m_lo_local, tl.max(z_lo, axis=1))
+
+    tl.store(
+        SPLIT_MAX + req * stride_smb + q_heads * stride_smh + split_id,
+        m_lo_local,
+        mask=g_mask,
+    )
+
+
+@triton.jit
+def _splitk_cert_q8_tau_v_kernel(
+    Q,
+    K_CACHE,
+    V_CACHE,
+    BLOCK_TABLE,
+    SEQ_LENS,
+    SLOPES,
+    SCORES_BUF,
+    PAGE_MAX,
+    SPLIT_MAX,
+    CAND_SCORES,
+    CAND_POS,
+    CAND_COUNTS,
+    DIFFUSE_FLAG,
+    GROUP_DIFFUSE,
+    OUT,
+    TAUS_OUT,
+    stride_qb,
+    stride_qh,
+    stride_kb,
+    stride_kt,
+    stride_kh,
+    stride_kd,
+    stride_vb,
+    stride_vt,
+    stride_vh,
+    stride_vd,
+    stride_btb,
+    stride_scb,
+    stride_sch,
+    stride_pmb,
+    stride_pmh,
+    stride_smb,
+    stride_smh,
+    stride_cb,
+    stride_ch,
+    stride_gdb,
+    stride_ob,
+    stride_oh,
+    stride_tb,
+    sm_scale: tl.constexpr,
+    ALPHA: tl.constexpr,
+    N_HEADS: tl.constexpr,
+    N_KV_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+    MAX_CAND: tl.constexpr,
+    USE_SPLIT_MAX_LB: tl.constexpr,
+    HAS_ALIBI: tl.constexpr,
+):
+    """Certified Exact-Q8 Stage 2: Filter via certified z_hi > tau*(SPLIT_MAX_LO),
+    re-score ONLY surviving candidates against exact FP16 K_CACHE, solve exact tau* in registers,
+    and gather ONLY active V rows. Zero approximation beyond FP16/FP32 rounding!
+    """
+    req = tl.program_id(0)
+    head = tl.program_id(1)
+    kv_head = head // (N_HEADS // N_KV_HEADS)
+
+    offs_d = tl.arange(0, HEAD_DIM)
+    seq_len = tl.load(SEQ_LENS + req).to(tl.int32)
+    if seq_len <= 0:
+        tl.store(CAND_COUNTS + req * stride_tb + head, 0)
+        tl.store(DIFFUSE_FLAG + req * stride_tb + head, 0)
+        tl.store(TAUS_OUT + req * stride_tb + head, -float("inf"))
+        tl.store(OUT + req * stride_ob + head * stride_oh + offs_d, tl.zeros((HEAD_DIM,), dtype=tl.float32).to(OUT.dtype.element_ty))
+        return
+
+    offs_sp = tl.arange(0, NUM_SPLITS)
+    sm_vals = tl.load(SPLIT_MAX + req * stride_smb + head * stride_smh + offs_sp)
+    mval_lo = tl.max(sm_vals, axis=0)
+    if mval_lo <= -1.0e30:
+        tl.store(CAND_COUNTS + req * stride_tb + head, 0)
+        tl.store(DIFFUSE_FLAG + req * stride_tb + head, 0)
+        tl.store(TAUS_OUT + req * stride_tb + head, -float("inf"))
+        tl.store(OUT + req * stride_ob + head * stride_oh + offs_d, tl.zeros((HEAD_DIM,), dtype=tl.float32).to(OUT.dtype.element_ty))
+        return
+
+    t_lo_filter = mval_lo - 1.0
+    if USE_SPLIT_MAX_LB and (NUM_SPLITS > 1):
+        sp_valid = sm_vals > -1.0e30
+        sp_cnt = tl.sum(sp_valid.to(tl.int32), axis=0)
+        sp_lo = t_lo_filter
+        sp_hi = mval_lo - tl.exp2((1.0 - ALPHA) * tl.log2(tl.maximum(sp_cnt.to(tl.float32), 1.0)))
+        sp_t = 0.5 * (sp_lo + sp_hi)
+        sp_done = tl.full((), 0, dtype=tl.int32)
+        for _ in range(6):
+            if sp_done == 0:
+                sp_act = sp_valid & (sm_vals > sp_t)
+                sp_dx = tl.where(sp_act, sm_vals - sp_t, 0.0)
+                sm0, sm1, sm2 = _entmax_moments(sp_dx, sp_act, ALPHA)
+                sa0 = tl.sum(sm0, axis=0)
+                sa1 = tl.sum(sm1, axis=0)
+                sa2 = tl.sum(sm2, axis=0)
+                t_lo_filter = tl.where(sa0 > 1.0001, tl.maximum(t_lo_filter, sp_t), t_lo_filter)
+                inv_tgt: tl.constexpr = 1.0 / 1.001
+                sp_t, sp_lo, sp_hi = safeguarded_halley_step(
+                    sp_t, sp_lo, sp_hi, sa0 * inv_tgt, sa1 * inv_tgt, sa2 * inv_tgt, ALPHA
+                )
+                sp_done = tl.where((tl.abs(sa0 - 1.001) <= 1.0e-5) | ((sp_hi - sp_lo) <= 1.0e-5), 1, 0)
+
+    sc_base = SCORES_BUF + req * stride_scb + head * stride_sch
+    cs_base = CAND_SCORES + req * stride_cb + head * stride_ch
+    cp_base = CAND_POS + req * stride_cb + head * stride_ch
+
+    # Pass 1: Pack all provably possible candidates (z_hi > t_lo_filter)
+    offs_c = tl.arange(0, MAX_CAND)
+    n_cand = 0
+    for st in range(0, seq_len, MAX_CAND):
+        idx = st + offs_c
+        in_b = idx < seq_len
+        s_tile = tl.load(sc_base + idx, mask=in_b, other=-float("inf"))
+        keep = in_b & (s_tile > t_lo_filter)
+        keep_i = keep.to(tl.int32)
+        cnt = tl.sum(keep_i, axis=0)
+        if cnt > 0:
+            if n_cand + cnt <= MAX_CAND:
+                ranks = n_cand + tl.cumsum(keep_i, axis=0) - 1
+                tl.store(cp_base + ranks, idx, mask=keep)
+            n_cand += cnt
+
+    tl.store(CAND_COUNTS + req * stride_tb + head, n_cand)
+
+    scale_z: tl.constexpr = (ALPHA - 1.0) * sm_scale
+    q_f32 = tl.load(Q + req * stride_qb + head * stride_qh + offs_d).to(tl.float32) * scale_z
+    q_pos = seq_len - 1
+    slope_z = 0.0
+    if HAS_ALIBI:
+        slope_z = tl.load(SLOPES + head).to(tl.float32) * (ALPHA - 1.0)
+    bt_req = BLOCK_TABLE + req * stride_btb
+
+    if n_cand <= MAX_CAND:
+        # Exact FP16 K re-scoring ONLY for the <= MAX_CAND certified candidates (16-row batched)
+        offs_v = tl.arange(0, 16)
+        for i in range(0, n_cand, 16):
+            vi = i + offs_v
+            vm = vi < n_cand
+            pos_v = tl.load(cp_base + vi, mask=vm, other=0).to(tl.int32)
+            logical_k = pos_v // PAGE_SIZE
+            tok_off = pos_v - logical_k * PAGE_SIZE
+            physical_k = tl.load(bt_req + logical_k, mask=vm, other=0).to(tl.int64)
+            k_tile = tl.load(
+                K_CACHE
+                + physical_k[:, None] * stride_kb
+                + tok_off[:, None] * stride_kt
+                + kv_head * stride_kh
+                + offs_d[None, :] * stride_kd,
+                mask=vm[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            z_ex = tl.sum(k_tile * q_f32[None, :], axis=1)
+            if HAS_ALIBI:
+                z_ex = z_ex + slope_z * (pos_v - q_pos).to(tl.float32)
+            tl.store(cs_base + vi, z_ex, mask=vm)
+
+        c_valid = offs_c < n_cand
+        cand_s = tl.load(cs_base + offs_c, mask=c_valid, other=-float("inf"))
+        cand_p = tl.load(cp_base + offs_c, mask=c_valid, other=0)
+
+        mval_ex = tl.max(cand_s, axis=0)
+        t_lo = tl.maximum(mval_ex - 1.0, t_lo_filter)
+        t_hi = mval_ex - tl.exp2((1.0 - ALPHA) * tl.log2(tl.maximum(seq_len.to(tl.float32), 1.0)))
+        t_lo = tl.minimum(t_lo, t_hi)
+        t = 0.5 * (t_lo + t_hi)
+
+        done = tl.full((), 0, dtype=tl.int32)
+        for _ in range(12):
+            if done == 0:
+                act = c_valid & (cand_s > t)
+                dx = tl.where(act, cand_s - t, 0.0)
+                m0, m1, m2 = _entmax_moments(dx, act, ALPHA)
+                a0 = tl.sum(m0, axis=0)
+                a1 = tl.sum(m1, axis=0)
+                a2 = tl.sum(m2, axis=0)
+                t, t_lo, t_hi = safeguarded_halley_step(t, t_lo, t_hi, a0, a1, a2, ALPHA)
+                done = tl.where((tl.abs(a0 - 1.0) <= 1.0e-6) | ((t_hi - t_lo) <= 1.0e-6), 1, 0)
+
+        act_f = c_valid & (cand_s > t)
+        dx_f = tl.where(act_f, cand_s - t, 0.0)
+        p_f = _entmax_prob(dx_f, act_f, ALPHA)
+        act_i = act_f.to(tl.int32)
+        n_act = tl.sum(act_i, axis=0)
+        act_ranks = tl.cumsum(act_i, axis=0) - 1
+        tl.store(cs_base + act_ranks, p_f, mask=act_f)
+        tl.store(cp_base + act_ranks, cand_p, mask=act_f)
+
+        acc = tl.zeros((HEAD_DIM,), dtype=tl.float32)
+        for i in range(n_act):
+            pos_i = tl.load(cp_base + i).to(tl.int32)
+            p_i = tl.load(cs_base + i)
+            logical_v = pos_i // PAGE_SIZE
+            tok_off = pos_i - logical_v * PAGE_SIZE
+            physical_v = tl.load(bt_req + logical_v).to(tl.int64)
+            v_row = tl.load(
+                V_CACHE
+                + physical_v * stride_vb
+                + tok_off * stride_vt
+                + kv_head * stride_vh
+                + offs_d * stride_vd
+            ).to(tl.float32)
+            acc += p_i * v_row
+
+        tl.store(DIFFUSE_FLAG + req * stride_tb + head, 0)
+        tl.store(TAUS_OUT + req * stride_tb + head, t)
+        tl.store(OUT + req * stride_ob + head * stride_oh + offs_d, acc.to(OUT.dtype.element_ty))
+    else:
+        # Exact diffuse fallback (> MAX_CAND survivors): re-score candidate pages in exact FP16
+        # into SCORES_BUF, solve exact tau*, and hand off V contraction to GQA Split-K Launch 3.
+        pm_base = PAGE_MAX + req * stride_pmb + head * stride_pmh
+        n_pages_req = tl.cdiv(seq_len, PAGE_SIZE)
+        offs_p = tl.arange(0, PAGE_SIZE)
+        mval_ex = -float("inf")
+        for p in range(n_pages_req):
+            p_max_hi = tl.load(pm_base + p)
+            pos = p * PAGE_SIZE + offs_p
+            tok_valid = pos < seq_len
+            if p_max_hi > t_lo_filter:
+                physical_k = tl.load(bt_req + p).to(tl.int64)
+                k_p = tl.load(
+                    K_CACHE
+                    + physical_k * stride_kb
+                    + offs_p[:, None] * stride_kt
+                    + kv_head * stride_kh
+                    + offs_d[None, :] * stride_kd,
+                    mask=tok_valid[:, None],
+                    other=0.0,
+                ).to(tl.float32)
+                s_p = tl.sum(k_p * q_f32[None, :], axis=1)
+                if HAS_ALIBI:
+                    s_p = s_p + slope_z * (pos - q_pos).to(tl.float32)
+                s_p = tl.where(tok_valid, s_p, -float("inf"))
+                tl.store(sc_base + pos, s_p, mask=tok_valid)
+                p_m = tl.max(s_p, axis=0)
+                tl.store(pm_base + p, p_m)
+                mval_ex = tl.maximum(mval_ex, p_m)
+            else:
+                tl.store(sc_base + pos, tl.full((PAGE_SIZE,), -float("inf"), dtype=tl.float32), mask=tok_valid)
+                tl.store(pm_base + p, -float("inf"))
+
+        t_lo = tl.maximum(mval_ex - 1.0, t_lo_filter)
+        t_hi = mval_ex - tl.exp2((1.0 - ALPHA) * tl.log2(tl.maximum(seq_len.to(tl.float32), 1.0)))
+        t_lo = tl.minimum(t_lo, t_hi)
+
+        hist16 = tl.zeros((16,), dtype=tl.int32)
+        span = tl.maximum(mval_ex - t_lo, 1.0e-6)
+        inv_bw = 16.0 / span
+        for st in range(0, seq_len, MAX_CAND):
+            idx = st + offs_c
+            in_b = idx < seq_len
+            s_tile = tl.load(sc_base + idx, mask=in_b, other=-float("inf"))
+            keep = in_b & (s_tile > t_lo)
+            bin_id = tl.minimum(tl.maximum(((s_tile - t_lo) * inv_bw).to(tl.int32), 0), 15)
+            hist16 += tl.histogram(bin_id, 16, mask=keep)
+
+        bins_idx = tl.arange(0, 16)
+        bw = span * 0.0625
+        centers = t_lo + (bins_idx.to(tl.float32) + 0.5) * bw
+        counts_f = hist16.to(tl.float32)
+        h_lo, h_hi = t_lo, t_hi
+        t = 0.5 * (h_lo + h_hi)
+        for _ in tl.static_range(4):
+            h_act = centers > t
+            h_dx = tl.where(h_act, centers - t, 0.0)
+            hm0, hm1, hm2 = _entmax_moments(h_dx, h_act, ALPHA)
+            ha0 = tl.sum(counts_f * hm0, axis=0)
+            ha1 = tl.sum(counts_f * hm1, axis=0)
+            ha2 = tl.sum(counts_f * hm2, axis=0)
+            t, h_lo, h_hi = safeguarded_halley_step(t, h_lo, h_hi, ha0, ha1, ha2, ALPHA)
+        t = tl.minimum(tl.maximum(t, t_lo), t_hi)
+
+        done = tl.full((), 0, dtype=tl.int32)
+        for _ in range(12):
+            if done == 0:
+                a0, a1, a2 = 0.0, 0.0, 0.0
+                for st in range(0, seq_len, MAX_CAND):
+                    idx_s = st + offs_c
+                    in_s = idx_s < seq_len
+                    s_s = tl.load(sc_base + idx_s, mask=in_s, other=-float("inf"))
+                    act_s = in_s & (s_s > t)
+                    dx_s = tl.where(act_s, s_s - t, 0.0)
+                    m0, m1, m2 = _entmax_moments(dx_s, act_s, ALPHA)
+                    a0 += tl.sum(m0, axis=0)
+                    a1 += tl.sum(m1, axis=0)
+                    a2 += tl.sum(m2, axis=0)
+                t, t_lo, t_hi = safeguarded_halley_step(t, t_lo, t_hi, a0, a1, a2, ALPHA)
+                done = tl.where((tl.abs(a0 - 1.0) <= 1.0e-6) | ((t_hi - t_lo) <= 1.0e-6), 1, 0)
+
+        tl.store(TAUS_OUT + req * stride_tb + head, t)
+        tl.store(DIFFUSE_FLAG + req * stride_tb + head, 1)
+        tl.store(GROUP_DIFFUSE + req * stride_gdb + kv_head, 1)
+
+
 def select_decode_pages(
     page_ub: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -1306,7 +1742,7 @@ def certsplash_decode(
                 **common,
             )
 
-    if mode == "exact" or live_pages <= topk_pages:
+    if mode in ("exact", "exact_q8") or live_pages <= topk_pages:
         used_splitk = live_pages > 32
         if not used_splitk:
             n_all = ((kv_cache.seq_lens + ps - 1) // ps).to(torch.int32).view(B, 1).expand(B, H_q).contiguous()
@@ -1321,59 +1757,128 @@ def certsplash_decode(
             if ws["partial_out"] is None or ws["partial_out"].shape != (B, H_q, num_splits, D):
                 ws["partial_out"] = torch.empty((B, H_q, num_splits, D), device=q3.device, dtype=torch.float32)
 
-            _splitk_exact_k_scan_kernel[(B, H_kv, num_splits)](
-                q3,
-                k_cache,
-                kv_cache.block_table,
-                kv_cache.seq_lens,
-                slopes,
-                ws["scores"],
-                ws["page_ub"],
-                ws["split_max"],
-                ws["group_diffuse"],
-                stride_qb=q3.stride(0), stride_qh=q3.stride(1),
-                stride_kb=k_cache.stride(0), stride_kt=k_cache.stride(1),
-                stride_kh=k_cache.stride(2), stride_kd=k_cache.stride(3),
-                stride_btb=kv_cache.block_table.stride(0),
-                stride_scb=ws["scores"].stride(0), stride_sch=ws["scores"].stride(1),
-                stride_pmb=ws["page_ub"].stride(0), stride_pmh=ws["page_ub"].stride(1),
-                stride_smb=ws["split_max"].stride(0), stride_smh=ws["split_max"].stride(1),
-                stride_gdb=ws["group_diffuse"].stride(0),
-                sm_scale=sm_scale, ALPHA=float(alpha),
-                GROUP_SIZE=GROUP_SIZE, G_PAD=G_PAD,
-                HEAD_DIM=D, PAGE_SIZE=ps,
-                NUM_SPLITS=num_splits, HAS_ALIBI=has_alibi,
-                num_warps=4, num_stages=3,
-            )
-            _splitk_exact_tau_v_kernel[(B, H_q)](
-                v_cache,
-                kv_cache.block_table,
-                kv_cache.seq_lens,
-                ws["scores"],
-                ws["split_max"],
-                ws["cand_scores"],
-                ws["cand_pos"],
-                ws["cand_counts"],
-                ws["diffuse_flag"],
-                ws["group_diffuse"],
-                out3,
-                ws["taus"],
-                stride_vb=v_cache.stride(0), stride_vt=v_cache.stride(1),
-                stride_vh=v_cache.stride(2), stride_vd=v_cache.stride(3),
-                stride_btb=kv_cache.block_table.stride(0),
-                stride_scb=ws["scores"].stride(0), stride_sch=ws["scores"].stride(1),
-                stride_smb=ws["split_max"].stride(0), stride_smh=ws["split_max"].stride(1),
-                stride_cb=ws["cand_scores"].stride(0), stride_ch=ws["cand_scores"].stride(1),
-                stride_gdb=ws["group_diffuse"].stride(0),
-                stride_ob=out3.stride(0), stride_oh=out3.stride(1),
-                stride_tb=ws["taus"].stride(0),
-                ALPHA=float(alpha),
-                N_HEADS=H_q, N_KV_HEADS=H_kv,
-                HEAD_DIM=D, PAGE_SIZE=ps,
-                NUM_SPLITS=num_splits, MAX_CAND=1024,
-                USE_SPLIT_MAX_LB=bool(use_split_max_lb),
-                num_warps=4,
-            )
+            if mode == "exact_q8":
+                if not kv_cache.quantize_k or kv_cache.k_q8 is None:
+                    raise ValueError("mode='exact_q8' requires CertPagedKVCache(..., quantize_k=True)")
+                _splitk_cert_q8_k_scan_kernel[(B, H_kv, num_splits)](
+                    q3,
+                    kv_cache.k_q8,
+                    kv_cache.k_qscale,
+                    kv_cache.k_qres,
+                    kv_cache.block_table,
+                    kv_cache.seq_lens,
+                    slopes,
+                    ws["scores"],
+                    ws["page_ub"],
+                    ws["split_max"],
+                    ws["group_diffuse"],
+                    stride_qb=q3.stride(0), stride_qh=q3.stride(1),
+                    stride_q8b=kv_cache.k_q8.stride(0), stride_q8t=kv_cache.k_q8.stride(1),
+                    stride_q8h=kv_cache.k_q8.stride(2), stride_q8d=kv_cache.k_q8.stride(3),
+                    stride_qsb=kv_cache.k_qscale.stride(0), stride_qst=kv_cache.k_qscale.stride(1),
+                    stride_btb=kv_cache.block_table.stride(0),
+                    stride_scb=ws["scores"].stride(0), stride_sch=ws["scores"].stride(1),
+                    stride_pmb=ws["page_ub"].stride(0), stride_pmh=ws["page_ub"].stride(1),
+                    stride_smb=ws["split_max"].stride(0), stride_smh=ws["split_max"].stride(1),
+                    stride_gdb=ws["group_diffuse"].stride(0),
+                    sm_scale=sm_scale, ALPHA=float(alpha),
+                    GROUP_SIZE=GROUP_SIZE, G_PAD=G_PAD,
+                    HEAD_DIM=D, PAGE_SIZE=ps,
+                    NUM_SPLITS=num_splits, HAS_ALIBI=has_alibi,
+                    num_warps=4, num_stages=3,
+                )
+                _splitk_cert_q8_tau_v_kernel[(B, H_q)](
+                    q3,
+                    k_cache,
+                    v_cache,
+                    kv_cache.block_table,
+                    kv_cache.seq_lens,
+                    slopes,
+                    ws["scores"],
+                    ws["page_ub"],
+                    ws["split_max"],
+                    ws["cand_scores"],
+                    ws["cand_pos"],
+                    ws["cand_counts"],
+                    ws["diffuse_flag"],
+                    ws["group_diffuse"],
+                    out3,
+                    ws["taus"],
+                    stride_qb=q3.stride(0), stride_qh=q3.stride(1),
+                    stride_kb=k_cache.stride(0), stride_kt=k_cache.stride(1),
+                    stride_kh=k_cache.stride(2), stride_kd=k_cache.stride(3),
+                    stride_vb=v_cache.stride(0), stride_vt=v_cache.stride(1),
+                    stride_vh=v_cache.stride(2), stride_vd=v_cache.stride(3),
+                    stride_btb=kv_cache.block_table.stride(0),
+                    stride_scb=ws["scores"].stride(0), stride_sch=ws["scores"].stride(1),
+                    stride_pmb=ws["page_ub"].stride(0), stride_pmh=ws["page_ub"].stride(1),
+                    stride_smb=ws["split_max"].stride(0), stride_smh=ws["split_max"].stride(1),
+                    stride_cb=ws["cand_scores"].stride(0), stride_ch=ws["cand_scores"].stride(1),
+                    stride_gdb=ws["group_diffuse"].stride(0),
+                    stride_ob=out3.stride(0), stride_oh=out3.stride(1),
+                    stride_tb=ws["taus"].stride(0),
+                    sm_scale=sm_scale, ALPHA=float(alpha),
+                    N_HEADS=H_q, N_KV_HEADS=H_kv,
+                    HEAD_DIM=D, PAGE_SIZE=ps,
+                    NUM_SPLITS=num_splits, MAX_CAND=1024,
+                    USE_SPLIT_MAX_LB=bool(use_split_max_lb),
+                    HAS_ALIBI=has_alibi,
+                    num_warps=4,
+                )
+            else:
+                _splitk_exact_k_scan_kernel[(B, H_kv, num_splits)](
+                    q3,
+                    k_cache,
+                    kv_cache.block_table,
+                    kv_cache.seq_lens,
+                    slopes,
+                    ws["scores"],
+                    ws["page_ub"],
+                    ws["split_max"],
+                    ws["group_diffuse"],
+                    stride_qb=q3.stride(0), stride_qh=q3.stride(1),
+                    stride_kb=k_cache.stride(0), stride_kt=k_cache.stride(1),
+                    stride_kh=k_cache.stride(2), stride_kd=k_cache.stride(3),
+                    stride_btb=kv_cache.block_table.stride(0),
+                    stride_scb=ws["scores"].stride(0), stride_sch=ws["scores"].stride(1),
+                    stride_pmb=ws["page_ub"].stride(0), stride_pmh=ws["page_ub"].stride(1),
+                    stride_smb=ws["split_max"].stride(0), stride_smh=ws["split_max"].stride(1),
+                    stride_gdb=ws["group_diffuse"].stride(0),
+                    sm_scale=sm_scale, ALPHA=float(alpha),
+                    GROUP_SIZE=GROUP_SIZE, G_PAD=G_PAD,
+                    HEAD_DIM=D, PAGE_SIZE=ps,
+                    NUM_SPLITS=num_splits, HAS_ALIBI=has_alibi,
+                    num_warps=4, num_stages=3,
+                )
+                _splitk_exact_tau_v_kernel[(B, H_q)](
+                    v_cache,
+                    kv_cache.block_table,
+                    kv_cache.seq_lens,
+                    ws["scores"],
+                    ws["split_max"],
+                    ws["cand_scores"],
+                    ws["cand_pos"],
+                    ws["cand_counts"],
+                    ws["diffuse_flag"],
+                    ws["group_diffuse"],
+                    out3,
+                    ws["taus"],
+                    stride_vb=v_cache.stride(0), stride_vt=v_cache.stride(1),
+                    stride_vh=v_cache.stride(2), stride_vd=v_cache.stride(3),
+                    stride_btb=kv_cache.block_table.stride(0),
+                    stride_scb=ws["scores"].stride(0), stride_sch=ws["scores"].stride(1),
+                    stride_smb=ws["split_max"].stride(0), stride_smh=ws["split_max"].stride(1),
+                    stride_cb=ws["cand_scores"].stride(0), stride_ch=ws["cand_scores"].stride(1),
+                    stride_gdb=ws["group_diffuse"].stride(0),
+                    stride_ob=out3.stride(0), stride_oh=out3.stride(1),
+                    stride_tb=ws["taus"].stride(0),
+                    ALPHA=float(alpha),
+                    N_HEADS=H_q, N_KV_HEADS=H_kv,
+                    HEAD_DIM=D, PAGE_SIZE=ps,
+                    NUM_SPLITS=num_splits, MAX_CAND=1024,
+                    USE_SPLIT_MAX_LB=bool(use_split_max_lb),
+                    num_warps=4,
+                )
             _splitk_exact_diffuse_v_kernel[(B, H_kv, num_splits)](
                 v_cache,
                 kv_cache.block_table,
@@ -1415,7 +1920,7 @@ def certsplash_decode(
                 num_warps=4,
             )
         if return_stats:
-            stats = {"mode": "exact", "pages_attended": live_pages, "certified_exact": True, "repaired": False}
+            stats = {"mode": mode, "pages_attended": live_pages, "certified_exact": True, "repaired": False}
             if used_splitk:
                 cc = ws["cand_counts"]
                 stats["cand_counts"] = cc.clone()

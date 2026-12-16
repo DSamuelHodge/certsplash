@@ -131,9 +131,10 @@ class CertPagedKVCache:
         self.k_std = torch.zeros(meta_shape, dtype=dtype, device=device)
         self.k_radius = torch.zeros((num_blocks, heads), dtype=torch.float32, device=device)
         if self.quantize_k:
-            self.k_q8 = torch.zeros((num_blocks, ps, heads, dim), dtype=torch.int8, device=device)
-            self.k_qscale = torch.zeros((num_blocks, ps, heads), dtype=torch.float16, device=device)
-            self.k_qres = torch.zeros((num_blocks, ps, heads), dtype=torch.float16, device=device)
+            # Contiguous HND layout per page: 1 contiguous 2 KB burst for k_q8 and 32 B bursts for scale/res
+            self.k_q8 = torch.zeros((num_blocks, heads, ps, dim), dtype=torch.int8, device=device)
+            self.k_qscale = torch.zeros((num_blocks, heads, ps), dtype=torch.float16, device=device)
+            self.k_qres = torch.zeros((num_blocks, heads, ps), dtype=torch.float16, device=device)
         else:
             self.k_q8 = None
             self.k_qscale = None
@@ -173,14 +174,14 @@ class CertPagedKVCache:
             old[5].view(batch, old_pages, heads)
         )
         if self.quantize_k and old[6] is not None:
-            self.k_q8.view(batch, new_pages, ps, heads, dim)[:, :old_pages].copy_(
-                old[6].view(batch, old_pages, ps, heads, dim)
+            self.k_q8.view(batch, new_pages, heads, ps, dim)[:, :old_pages].copy_(
+                old[6].view(batch, old_pages, heads, ps, dim)
             )
-            self.k_qscale.view(batch, new_pages, ps, heads)[:, :old_pages].copy_(
-                old[7].view(batch, old_pages, ps, heads)
+            self.k_qscale.view(batch, new_pages, heads, ps)[:, :old_pages].copy_(
+                old[7].view(batch, old_pages, heads, ps)
             )
-            self.k_qres.view(batch, new_pages, ps, heads)[:, :old_pages].copy_(
-                old[8].view(batch, old_pages, ps, heads)
+            self.k_qres.view(batch, new_pages, heads, ps)[:, :old_pages].copy_(
+                old[8].view(batch, old_pages, heads, ps)
             )
         self.workspaces.clear()
 
@@ -239,8 +240,12 @@ class CertPagedKVCache:
             self._quantize_k_pages(batch, pages, ps, heads, dim)
 
     def _quantize_k_pages(self, batch: int, pages: int, ps: int, heads: int, dim: int) -> None:
-        """Populate per-token symmetric INT8 shadow cache + exact L2 residual norms for Certified Exact-Q8."""
-        k_live = self.k_cache.view(batch, self.max_pages, ps, heads, dim)[:, :pages].float()
+        """Populate contiguous HND per-token INT8 shadow cache + exact L2 residual norms for Certified Exact-Q8."""
+        k_live = (
+            self.k_cache.view(batch, self.max_pages, ps, heads, dim)[:, :pages]
+            .permute(0, 1, 3, 2, 4)
+            .float()
+        )
         amax = k_live.abs().amax(dim=-1)
         scale = torch.where(amax > 0.0, amax / 127.0, torch.zeros_like(amax))
         inv_scale = torch.where(amax > 0.0, 127.0 / amax.clamp(min=1.0e-30), torch.zeros_like(amax))
@@ -248,9 +253,9 @@ class CertPagedKVCache:
         scale_h = scale.half()
         deq = q8.float() * scale_h.float().unsqueeze(-1)
         res = (k_live - deq).norm(dim=-1) * 1.005 + 2.0e-4
-        self.k_q8.view(batch, self.max_pages, ps, heads, dim)[:, :pages].copy_(q8)
-        self.k_qscale.view(batch, self.max_pages, ps, heads)[:, :pages].copy_(scale_h)
-        self.k_qres.view(batch, self.max_pages, ps, heads)[:, :pages].copy_(res.half())
+        self.k_q8.view(batch, self.max_pages, heads, ps, dim)[:, :pages].copy_(q8)
+        self.k_qscale.view(batch, self.max_pages, heads, ps)[:, :pages].copy_(scale_h)
+        self.k_qres.view(batch, self.max_pages, heads, ps)[:, :pages].copy_(res.half())
 
     def append(self, k_new: torch.Tensor, v_new: Optional[torch.Tensor] = None, *, update_metadata: bool = True) -> None:
         """Append 1 token per batch item ([B, H_kv, 1, D]) with zero host-device sync.

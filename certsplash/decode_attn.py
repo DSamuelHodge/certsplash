@@ -1167,11 +1167,11 @@ def _splitk_cert_q8_k_scan_kernel(
     stride_qb,
     stride_qh,
     stride_q8b,
-    stride_q8t,
     stride_q8h,
+    stride_q8t,
     stride_q8d,
     stride_qsb,
-    stride_qst,
+    stride_qsh,
     stride_btb,
     stride_scb,
     stride_sch,
@@ -1248,19 +1248,19 @@ def _splitk_cert_q8_k_scan_kernel(
             k_q8 = tl.load(
                 K_Q8
                 + physical * stride_q8b
-                + offs_p[:, None] * stride_q8t
                 + kv_head * stride_q8h
+                + offs_p[:, None] * stride_q8t
                 + offs_d[None, :] * stride_q8d,
                 mask=tok_valid[:, None],
                 other=0,
             )
             k_sc = tl.load(
-                K_QSCALE + physical * stride_qsb + offs_p * stride_qst + kv_head,
+                K_QSCALE + physical * stride_qsb + kv_head * stride_qsh + offs_p,
                 mask=tok_valid,
                 other=0.0,
             ).to(tl.float32)
             k_rs = tl.load(
-                K_QRES + physical * stride_qsb + offs_p * stride_qst + kv_head,
+                K_QRES + physical * stride_qsb + kv_head * stride_qsh + offs_p,
                 mask=tok_valid,
                 other=0.0,
             ).to(tl.float32)
@@ -1773,9 +1773,9 @@ def certsplash_decode(
                     ws["split_max"],
                     ws["group_diffuse"],
                     stride_qb=q3.stride(0), stride_qh=q3.stride(1),
-                    stride_q8b=kv_cache.k_q8.stride(0), stride_q8t=kv_cache.k_q8.stride(1),
-                    stride_q8h=kv_cache.k_q8.stride(2), stride_q8d=kv_cache.k_q8.stride(3),
-                    stride_qsb=kv_cache.k_qscale.stride(0), stride_qst=kv_cache.k_qscale.stride(1),
+                    stride_q8b=kv_cache.k_q8.stride(0), stride_q8h=kv_cache.k_q8.stride(1),
+                    stride_q8t=kv_cache.k_q8.stride(2), stride_q8d=kv_cache.k_q8.stride(3),
+                    stride_qsb=kv_cache.k_qscale.stride(0), stride_qsh=kv_cache.k_qscale.stride(1),
                     stride_btb=kv_cache.block_table.stride(0),
                     stride_scb=ws["scores"].stride(0), stride_sch=ws["scores"].stride(1),
                     stride_pmb=ws["page_ub"].stride(0), stride_pmh=ws["page_ub"].stride(1),

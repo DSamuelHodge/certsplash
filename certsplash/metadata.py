@@ -289,11 +289,11 @@ def _paged_append_and_refresh_kernel(
     stride_vh,
     stride_vd,
     stride_q8b,
-    stride_q8t,
     stride_q8h,
+    stride_q8t,
     stride_q8d,
     stride_qsb,
-    stride_qst,
+    stride_qsh,
     stride_btb,
     stride_mb,
     stride_mh,
@@ -348,11 +348,11 @@ def _paged_append_and_refresh_kernel(
         diff_q = kf - q_i8.to(tl.float32) * scale_h.to(tl.float32)
         res = tl.sqrt(tl.sum(diff_q * diff_q, axis=0)) * 1.005 + 2.0e-4
         tl.store(
-            K_Q8 + phys * stride_q8b + tok_idx * stride_q8t + h * stride_q8h + offs_d * stride_q8d,
+            K_Q8 + phys * stride_q8b + h * stride_q8h + tok_idx * stride_q8t + offs_d * stride_q8d,
             q_i8,
         )
-        tl.store(K_QSCALE + phys * stride_qsb + tok_idx * stride_qst + h, scale_h)
-        tl.store(K_QRES + phys * stride_qsb + tok_idx * stride_qst + h, res.to(K_QRES.dtype.element_ty))
+        tl.store(K_QSCALE + phys * stride_qsb + h * stride_qsh + tok_idx, scale_h)
+        tl.store(K_QRES + phys * stride_qsb + h * stride_qsh + tok_idx, res.to(K_QRES.dtype.element_ty))
 
     if UPDATE_METADATA and (tok_idx == (PAGE_SIZE - 1)):
         offs_t = tl.arange(0, PAGE_SIZE)

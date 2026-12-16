@@ -413,6 +413,7 @@ def paged_append_and_refresh(
     k_qscale: Optional[torch.Tensor] = None,
     k_qres: Optional[torch.Tensor] = None,
     k_qnorm: Optional[torch.Tensor] = None,
+    k_qmean: Optional[torch.Tensor] = None,
     h_sign: Optional[torch.Tensor] = None,
 ) -> None:
     """Zero-sync, overflow-safe, CUDA-Graphable fused append + conditional metadata refresh."""
@@ -423,7 +424,8 @@ def paged_append_and_refresh(
     v3 = k3 if shared_kv else v_new[:, :, 0, :].contiguous()
     quantize_k = k_q8 is not None and k_qscale is not None and k_qres is not None and k_qnorm is not None
     if quantize_k and h_sign is not None:
-        k_rot3 = (torch.matmul(k3.float(), h_sign.float()) * (1.0 / math.sqrt(head_dim))).contiguous()
+        k_centered = k3.float() - k_qmean if k_qmean is not None else k3.float()
+        k_rot3 = (torch.matmul(k_centered, h_sign.float()) * (1.0 / math.sqrt(head_dim))).contiguous()
     else:
         k_rot3 = k3
     q8_t = k_q8 if quantize_k else k_cache

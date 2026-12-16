@@ -65,6 +65,7 @@ class CertPagedKVCache:
         self.k_qscale: Optional[torch.Tensor] = None
         self.k_qres: Optional[torch.Tensor] = None
         self.k_qnorm: Optional[torch.Tensor] = None
+        self.k_qmean: Optional[torch.Tensor] = None
         self.block_table: Optional[torch.Tensor] = None
         self.seq_lens: Optional[torch.Tensor] = None
         self.k_center: Optional[torch.Tensor] = None
@@ -158,11 +159,13 @@ class CertPagedKVCache:
             self.k_qscale = torch.zeros((num_blocks, heads, ps), dtype=torch.float16, device=device)
             self.k_qres = torch.zeros((num_blocks, heads, ps), dtype=torch.float16, device=device)
             self.k_qnorm = torch.zeros((num_blocks, heads, ps), dtype=torch.float16, device=device)
+            self.k_qmean = torch.zeros((batch, heads, dim), dtype=torch.float32, device=device)
         else:
             self.k_q8 = None
             self.k_qscale = None
             self.k_qres = None
             self.k_qnorm = None
+            self.k_qmean = None
         self.overflow_flag = torch.zeros((1,), dtype=torch.int32, device=device)
         self._max_cap_t = torch.tensor(max_pages * ps, dtype=torch.int32, device=device)
 
@@ -180,6 +183,7 @@ class CertPagedKVCache:
             self.k_qscale,
             self.k_qres,
             self.k_qnorm,
+            self.k_qmean,
         )
         batch, heads, dim = self.batch, self.num_kv_heads, self.head_dim
         self._allocate(batch, heads, dim, self.kv.dtype, self.kv.device, new_pages)
@@ -211,6 +215,8 @@ class CertPagedKVCache:
             self.k_qnorm.view(batch, new_pages, heads, ps)[:, :old_pages].copy_(
                 old[9].view(batch, old_pages, heads, ps)
             )
+            if old[10] is not None:
+                self.k_qmean.copy_(old[10])
         self.workspaces.clear()
 
     def initialize(
@@ -268,14 +274,22 @@ class CertPagedKVCache:
             self._quantize_k_pages(batch, pages, ps, heads, dim)
 
     def _quantize_k_pages(self, batch: int, pages: int, ps: int, heads: int, dim: int) -> None:
-        """Populate Hadamard-rotated contiguous HND per-token INT8 shadow cache + exact L2 residual norms."""
+        """Populate mean-centered, Hadamard-rotated HND INT8 shadow cache + exact L2 residual norms."""
         k_live = (
             self.k_cache.view(batch, self.max_pages, ps, heads, dim)[:, :pages]
             .permute(0, 1, 3, 2, 4)
             .float()
         )
+        # Subtract per-(batch, kv_head) mean over live tokens to strip LLM bias/sink DC norms
+        pos = torch.arange(pages * ps, device=self.k_cache.device).view(1, pages, 1, ps)
+        valid = (pos < self.seq_lens.to(torch.int64).view(batch, 1, 1, 1)).float()
+        cnt = valid.sum(dim=(1, 3)).clamp(min=1.0).unsqueeze(-1)  # [B, H_kv, 1]
+        k_mean = (k_live * valid.unsqueeze(-1)).sum(dim=(1, 3)) / cnt  # [B, H_kv, D]
+        self.k_qmean.copy_(k_mean)
+        k_centered = k_live - k_mean[:, None, :, None, :]
+
         h_sign = get_hadamard_sign_matrix(dim, self.k_cache.device)
-        k_rot = torch.matmul(k_live, h_sign.float()) * (1.0 / math.sqrt(dim))
+        k_rot = torch.matmul(k_centered, h_sign.float()) * (1.0 / math.sqrt(dim))
         amax = k_rot.abs().amax(dim=-1)
         scale = torch.where(amax > 0.0, amax / 127.0, torch.zeros_like(amax))
         inv_scale = torch.where(amax > 0.0, 127.0 / amax.clamp(min=1.0e-30), torch.zeros_like(amax))
@@ -328,6 +342,7 @@ class CertPagedKVCache:
             k_qscale=self.k_qscale,
             k_qres=self.k_qres,
             k_qnorm=self.k_qnorm,
+            k_qmean=self.k_qmean,
             h_sign=get_hadamard_sign_matrix(self.head_dim, k_new.device) if self.quantize_k else None,
         )
         # Clamp seq_lens at capacity so overflowed graph replays never exceed allocated pages

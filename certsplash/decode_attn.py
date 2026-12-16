@@ -1157,6 +1157,7 @@ def _splitk_cert_q8_k_scan_kernel(
     K_Q8,
     K_QSCALE,
     K_QRES,
+    K_QNORM,
     BLOCK_TABLE,
     SEQ_LENS,
     SLOPES,
@@ -1223,14 +1224,21 @@ def _splitk_cert_q8_k_scan_kernel(
     m_lo_local = tl.full((G_PAD,), -float("inf"), dtype=tl.float32)
 
     if p_start < p_end:
-        q_raw = tl.load(
+        q_f32 = tl.load(
             Q + req * stride_qb + q_heads[:, None] * stride_qh + offs_d[None, :],
             mask=g_mask[:, None],
             other=0.0,
-        )
-        q_in = q_raw.to(input_dtype)
-        q_f32 = q_raw.to(tl.float32)
-        q_norm = tl.sqrt(tl.sum(q_f32 * q_f32, axis=1)) * scale_z
+        ).to(tl.float32)
+        q_amax = tl.max(tl.abs(q_f32), axis=1)
+        q_has_nz = q_amax > 0.0
+        q_sc = tl.where(q_has_nz, q_amax * (1.0 / 127.0), 0.0)
+        q_inv = tl.where(q_has_nz, 127.0 / tl.maximum(q_amax, 1.0e-30), 0.0)
+        q_i8 = tl.minimum(tl.maximum(tl.floor(q_f32 * q_inv[:, None] + 0.5), -127.0), 127.0).to(tl.int8)
+        q_hat = q_i8.to(tl.float32) * q_sc[:, None]
+        q_hat_norm = tl.sqrt(tl.sum(q_hat * q_hat, axis=1)) * scale_z
+        q_diff = q_f32 - q_hat
+        q_res = (tl.sqrt(tl.sum(q_diff * q_diff, axis=1)) * 1.005 + 1.0e-5) * scale_z
+        q_sc_z = q_sc * scale_z
 
         slopes_z = tl.zeros((G_PAD,), dtype=tl.float32)
         if HAS_ALIBI:
@@ -1264,17 +1272,21 @@ def _splitk_cert_q8_k_scan_kernel(
                 mask=tok_valid,
                 other=0.0,
             ).to(tl.float32)
+            k_nm = tl.load(
+                K_QNORM + physical * stride_qsb + kv_head * stride_qsh + offs_p,
+                mask=tok_valid,
+                other=0.0,
+            ).to(tl.float32)
 
-            k_f16 = k_q8.to(input_dtype)
             if PAGE_SIZE >= 16:
-                raw_dot = tl.dot(q_in, tl.trans(k_f16))
+                raw_dot = tl.dot(q_i8, tl.trans(k_q8)).to(tl.float32)
             else:
-                raw_dot = tl.sum(q_f32[:, None, :] * k_q8.to(tl.float32)[None, :, :], axis=2)
+                raw_dot = tl.sum(q_i8.to(tl.float32)[:, None, :] * k_q8.to(tl.float32)[None, :, :], axis=2)
 
-            z_hat = raw_dot * (k_sc[None, :] * scale_z)
+            z_hat = raw_dot * (q_sc_z[:, None] * k_sc[None, :])
             if HAS_ALIBI:
                 z_hat = z_hat + slopes_z[:, None] * (pos[None, :] - q_pos).to(tl.float32)
-            delta = q_norm[:, None] * k_rs[None, :]
+            delta = q_hat_norm[:, None] * k_rs[None, :] + q_res[:, None] * k_nm[None, :]
             z_hi = tl.where(tok_valid[None, :], z_hat + delta, -float("inf"))
             z_lo = tl.where(tok_valid[None, :], z_hat - delta, -float("inf"))
 
@@ -1750,7 +1762,8 @@ def certsplash_decode(
         else:
             # Fused Split-K Exact FlashEntmax Decode (0% error, 0 persistent metadata;
             # sparse heads finish in Launch 2 registers, diffuse KV groups use GQA Split-K V contraction)
-            target_splits = triton.next_power_of_2(max(1, min(64, triton.cdiv(64, max(B * H_kv, 1)))))
+            target_ctas = 256 if mode == "exact_q8" else 64
+            target_splits = triton.next_power_of_2(max(1, min(64, triton.cdiv(target_ctas, max(B * H_kv, 1)))))
             num_splits = min(target_splits, 64)
             if ws["group_diffuse"] is None or ws["group_diffuse"].shape != (B, H_kv):
                 ws["group_diffuse"] = torch.zeros((B, H_kv), device=q3.device, dtype=torch.int32)
@@ -1765,6 +1778,7 @@ def certsplash_decode(
                     kv_cache.k_q8,
                     kv_cache.k_qscale,
                     kv_cache.k_qres,
+                    kv_cache.k_qnorm,
                     kv_cache.block_table,
                     kv_cache.seq_lens,
                     slopes,

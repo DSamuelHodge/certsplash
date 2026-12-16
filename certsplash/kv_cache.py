@@ -43,6 +43,7 @@ class CertPagedKVCache:
         self.k_q8: Optional[torch.Tensor] = None
         self.k_qscale: Optional[torch.Tensor] = None
         self.k_qres: Optional[torch.Tensor] = None
+        self.k_qnorm: Optional[torch.Tensor] = None
         self.block_table: Optional[torch.Tensor] = None
         self.seq_lens: Optional[torch.Tensor] = None
         self.k_center: Optional[torch.Tensor] = None
@@ -131,14 +132,16 @@ class CertPagedKVCache:
         self.k_std = torch.zeros(meta_shape, dtype=dtype, device=device)
         self.k_radius = torch.zeros((num_blocks, heads), dtype=torch.float32, device=device)
         if self.quantize_k:
-            # Contiguous HND layout per page: 1 contiguous 2 KB burst for k_q8 and 32 B bursts for scale/res
+            # Contiguous HND layout per page: 1 contiguous 2 KB burst for k_q8 and 32 B bursts for scale/res/norm
             self.k_q8 = torch.zeros((num_blocks, heads, ps, dim), dtype=torch.int8, device=device)
             self.k_qscale = torch.zeros((num_blocks, heads, ps), dtype=torch.float16, device=device)
             self.k_qres = torch.zeros((num_blocks, heads, ps), dtype=torch.float16, device=device)
+            self.k_qnorm = torch.zeros((num_blocks, heads, ps), dtype=torch.float16, device=device)
         else:
             self.k_q8 = None
             self.k_qscale = None
             self.k_qres = None
+            self.k_qnorm = None
         self.overflow_flag = torch.zeros((1,), dtype=torch.int32, device=device)
         self._max_cap_t = torch.tensor(max_pages * ps, dtype=torch.int32, device=device)
 
@@ -155,6 +158,7 @@ class CertPagedKVCache:
             self.k_q8,
             self.k_qscale,
             self.k_qres,
+            self.k_qnorm,
         )
         batch, heads, dim = self.batch, self.num_kv_heads, self.head_dim
         self._allocate(batch, heads, dim, self.kv.dtype, self.kv.device, new_pages)
@@ -182,6 +186,9 @@ class CertPagedKVCache:
             )
             self.k_qres.view(batch, new_pages, heads, ps)[:, :old_pages].copy_(
                 old[8].view(batch, old_pages, heads, ps)
+            )
+            self.k_qnorm.view(batch, new_pages, heads, ps)[:, :old_pages].copy_(
+                old[9].view(batch, old_pages, heads, ps)
             )
         self.workspaces.clear()
 
@@ -253,9 +260,11 @@ class CertPagedKVCache:
         scale_h = scale.half()
         deq = q8.float() * scale_h.float().unsqueeze(-1)
         res = (k_live - deq).norm(dim=-1) * 1.005 + 2.0e-4
+        knorm = k_live.norm(dim=-1) * 1.002 + 1.0e-4
         self.k_q8.view(batch, self.max_pages, heads, ps, dim)[:, :pages].copy_(q8)
         self.k_qscale.view(batch, self.max_pages, heads, ps)[:, :pages].copy_(scale_h)
         self.k_qres.view(batch, self.max_pages, heads, ps)[:, :pages].copy_(res.half())
+        self.k_qnorm.view(batch, self.max_pages, heads, ps)[:, :pages].copy_(knorm.half())
 
     def append(self, k_new: torch.Tensor, v_new: Optional[torch.Tensor] = None, *, update_metadata: bool = True) -> None:
         """Append 1 token per batch item ([B, H_kv, 1, D]) with zero host-device sync.
@@ -295,6 +304,7 @@ class CertPagedKVCache:
             k_q8=self.k_q8,
             k_qscale=self.k_qscale,
             k_qres=self.k_qres,
+            k_qnorm=self.k_qnorm,
         )
         # Clamp seq_lens at capacity so overflowed graph replays never exceed allocated pages
         torch.minimum(self.seq_lens + 1, self._max_cap_t, out=self.seq_lens)

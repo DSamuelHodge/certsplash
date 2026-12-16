@@ -672,6 +672,7 @@ def _splitk_exact_k_scan_kernel(
     if split_id == 0:
         tl.store(GROUP_DIFFUSE + req * stride_gdb + kv_head, 0)
 
+    input_dtype = Q.dtype.element_ty
     scale_z: tl.constexpr = (ALPHA - 1.0) * sm_scale
 
     seq_len = tl.load(SEQ_LENS + req).to(tl.int32)

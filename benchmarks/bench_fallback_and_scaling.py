@@ -79,11 +79,18 @@ def profile_l1_l2(fn, l2_flush: torch.Tensor, iters: int = 9) -> tuple[float, fl
         with profile(activities=[ProfilerActivity.CUDA]) as prof:
             fn()
             torch.cuda.synchronize()
+        l1_iter, l2_iter = 0.0, 0.0
         for evt in prof.key_averages():
             if "_splitk_exact_k_scan_kernel" in evt.key:
-                l1s.append(evt.device_time_total / 1000.0)
-            elif "_splitk_exact_tau_v_kernel" in evt.key:
-                l2s.append(evt.device_time_total / 1000.0)
+                l1_iter += evt.device_time_total / 1000.0
+            elif (
+                "_splitk_exact_tau_v_kernel" in evt.key
+                or "_splitk_exact_diffuse_v_kernel" in evt.key
+                or "_splitk_exact_diffuse_reduce_kernel" in evt.key
+            ):
+                l2_iter += evt.device_time_total / 1000.0
+        l1s.append(l1_iter)
+        l2s.append(l2_iter)
     return sorted(l1s)[len(l1s) // 2], sorted(l2s)[len(l2s) // 2]
 
 

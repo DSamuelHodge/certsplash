@@ -29,6 +29,14 @@ def _entmax_moments(x, mask, alpha: tl.constexpr):
     elif alpha == 1.3333333333333333:
         x2 = x * x
         return tl.where(mask, x2 * x, 0.0), tl.where(mask, x2, 0.0), tl.where(mask, x, 0.0)
+    elif alpha == 1.25:
+        x2 = x * x
+        return tl.where(mask, x2 * x2, 0.0), tl.where(mask, x2 * x, 0.0), tl.where(mask, x2, 0.0)
+    elif alpha == 1.2:
+        x2 = x * x
+        x3 = x2 * x
+        x4 = x2 * x2
+        return tl.where(mask, x4 * x, 0.0), tl.where(mask, x4, 0.0), tl.where(mask, x3, 0.0)
     else:
         beta: tl.constexpr = 1.0 / (alpha - 1.0)
         if beta > 2.0:
@@ -53,6 +61,12 @@ def _entmax_prob(x, mask, alpha: tl.constexpr):
         return tl.where(mask, x, 0.0)
     elif alpha == 1.3333333333333333:
         return tl.where(mask, x * x * x, 0.0)
+    elif alpha == 1.25:
+        x2 = x * x
+        return tl.where(mask, x2 * x2, 0.0)
+    elif alpha == 1.2:
+        x2 = x * x
+        return tl.where(mask, x2 * x2 * x, 0.0)
     else:
         beta: tl.constexpr = 1.0 / (alpha - 1.0)
         return tl.where(mask, _pow_pos(x, beta), 0.0)

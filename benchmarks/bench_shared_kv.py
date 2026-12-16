@@ -14,7 +14,10 @@ import torch
 import torch.nn.functional as F
 
 from certsplash import CertPagedKVCache, certsplash_decode
-from benchmarks.bench_fallback_and_scaling import oracle_decode_f64, profile_l1_l2, time_cold_l2_graph
+try:
+    from bench_fallback_and_scaling import oracle_decode_f64, profile_l1_l2, time_cold_l2_graph
+except ImportError:
+    from benchmarks.bench_fallback_and_scaling import oracle_decode_f64, profile_l1_l2, time_cold_l2_graph
 
 
 def verify_shared_kv_correctness(device: str):

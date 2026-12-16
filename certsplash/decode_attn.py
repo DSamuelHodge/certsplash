@@ -1669,8 +1669,8 @@ class _DecodeWorkspace:
                 "repaired_counts": torch.zeros((batch, n_heads), device=device, dtype=torch.int32),
                 "all_pages_idx": torch.arange(max_pages, device=device, dtype=torch.int32).view(1, 1, max_pages).expand(batch, n_heads, max_pages).contiguous(),
                 "split_max": torch.empty((batch, n_heads, 64), device=device, dtype=torch.float32),
-                "cand_scores": torch.empty((batch, n_heads, 1024), device=device, dtype=torch.float32),
-                "cand_pos": torch.empty((batch, n_heads, 1024), device=device, dtype=torch.int32),
+                "cand_scores": torch.empty((batch, n_heads, 2048), device=device, dtype=torch.float32),
+                "cand_pos": torch.empty((batch, n_heads, 2048), device=device, dtype=torch.int32),
                 "cand_counts": torch.zeros((batch, n_heads), device=device, dtype=torch.int32),
                 "diffuse_flag": torch.zeros((batch, n_heads), device=device, dtype=torch.int32),
                 "group_diffuse": None,
@@ -1862,7 +1862,7 @@ def certsplash_decode(
                     sm_scale=sm_scale, ALPHA=float(alpha),
                     N_HEADS=H_q, N_KV_HEADS=H_kv,
                     HEAD_DIM=D, PAGE_SIZE=ps,
-                    NUM_SPLITS=num_splits, MAX_CAND=1024,
+                    NUM_SPLITS=num_splits, MAX_CAND=2048,
                     USE_SPLIT_MAX_LB=bool(use_split_max_lb),
                     HAS_ALIBI=has_alibi,
                     num_warps=4,
@@ -1917,7 +1917,7 @@ def certsplash_decode(
                     ALPHA=float(alpha),
                     N_HEADS=H_q, N_KV_HEADS=H_kv,
                     HEAD_DIM=D, PAGE_SIZE=ps,
-                    NUM_SPLITS=num_splits, MAX_CAND=1024,
+                    NUM_SPLITS=num_splits, MAX_CAND=2048,
                     USE_SPLIT_MAX_LB=bool(use_split_max_lb),
                     num_warps=4,
                 )
@@ -1968,7 +1968,7 @@ def certsplash_decode(
                 stats["cand_counts"] = cc.clone()
                 stats["max_cand_count"] = int(cc.max().item())
                 stats["mean_cand_count"] = float(cc.float().mean().item())
-                stats["fallback_heads"] = int((cc > 1024).sum().item())
+                stats["fallback_heads"] = int((cc > 2048).sum().item())
             return out, stats
         return out
 

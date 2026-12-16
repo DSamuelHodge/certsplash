@@ -1761,10 +1761,14 @@ def certsplash_decode(
             _launch_decode(ws["all_pages_idx"], n_all, live_pages, append_tail=False)
         else:
             # Fused Split-K Exact FlashEntmax Decode (0% error, 0 persistent metadata;
-            # sparse heads finish in Launch 2 registers, diffuse KV groups use GQA Split-K V contraction)
-            target_ctas = 256 if mode == "exact_q8" else 64
-            target_splits = triton.next_power_of_2(max(1, min(64, triton.cdiv(target_ctas, max(B * H_kv, 1)))))
+            # sparse heads finish in Launch 2 registers, diffuse KV groups use GQA Split-K V contraction).
+            # Target ~256 CTAs (>=4 CTAs/SM on L4/A100) for high HBM bandwidth saturation in both
+            # FP16 and Certified Exact-Q8 modes, while keeping >=8 pages per split on short contexts.
+            target_splits = triton.next_power_of_2(max(1, min(64, triton.cdiv(256, max(B * H_kv, 1)))))
             num_splits = min(target_splits, 64)
+            max_useful_splits = max(1, live_pages // 8)
+            while num_splits > 1 and num_splits > max_useful_splits:
+                num_splits //= 2
             if ws["group_diffuse"] is None or ws["group_diffuse"].shape != (B, H_kv):
                 ws["group_diffuse"] = torch.zeros((B, H_kv), device=q3.device, dtype=torch.int32)
             if ws["partial_out"] is None or ws["partial_out"].shape != (B, H_q, num_splits, D):

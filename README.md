@@ -16,9 +16,9 @@ CertSplash is a unified Triton kernel library for $\alpha$-entmax adaptive spars
 
 2. **2-Launch Fused Split-K Exact FlashEntmax Decode (`certsplash_decode`, `mode="exact"`)**:
    - Exploits the exact mathematical identity $\tau^* \ge \max(z) - 1$ for all $\alpha > 1$ in scaled score units $z = (\alpha - 1)\,\frac{q \cdot k}{\sqrt{d}}$ (equivalently $\frac{q \cdot k}{\sqrt{d}} > \max\!\left(\frac{q \cdot k}{\sqrt{d}}\right) - \frac{1}{\alpha - 1}$ in unscaled logit units), eagerly tightened in registers via the provable Active-Set split-max lower bound $\tau^*(\text{split\_max}) \le \tau^*$ (`use_split_max_lb=True`, default):
-     - **Launch 1**: Grid `(B, H_kv, NUM_SPLITS)` scans `K` pages ONCE per KV head via Tensor Cores (0 `V` reads, 0 metadata bytes), storing scaled scores $z$ (plus scaled ALiBi bias if enabled) and per-split maxima.
+     - **Launch 1**: Grid `(B, H_kv, NUM_SPLITS)` scans `K` pages ONCE per KV head via Tensor Cores (0 `V` reads, no persistent metadata), storing scaled scores $z$ (plus scaled ALiBi bias if enabled) into transient per-step workspace (`SCORES_BUF`, ~3.1% of `K+V` bytes at GQA=4) and per-split maxima (`SPLIT_MAX`).
      - **Launch 2**: Grid `(B, H_q)` tightens `t_lo_filter >= max(z) - 1` up front in registers via the certified split-max lower bound (same-seed A/B shows eager LB beats lazy LB on both peaked heads—by cutting Pass-1 candidate writes—and borderline/overflowing heads—by avoiding a second scan), scans `SCORES_BUF` once, solves exact $\tau^*$ in registers (early-exit safeguarded Halley, up to 12 steps), and gathers **only the truly active `V` rows**. On overflow (`> 1,024` survivors), it compacts surviving `(z, pos)` in-place into private per-CTA `SCORES_BUF` / `FB_POS` with a 16-bin histogram warm-start, runs early-exit Halley strictly over the compacted subset, and gathers active `V` rows in 16-row-batched `(16, D)` tiles — preserving exactness with **no approximation beyond FP16/FP32 rounding**.
-     - *Realistic HBM ceiling & fallback slowdown:* On L4, Launch 1 moves `K` + `SCORES_BUF` writes at ~198–235 GB/s vs ~227–260 GB/s for dense SDPA/FlashInfer, placing the realistic sparse-head ceiling at **~1.6–1.7×** (achieved **1.47×–1.57×** vs contiguous SDPA and **1.50×–1.62×** vs paged FlashInfer across `16K–128K`, `B=1..8`). All tested $\alpha \in \{1.5, 2.0\}$ flat-logit fallback cases remain faster than dense SDPA (`0.76–1.07 ms` vs `1.18 ms`); exact mode runs slower than dense SDPA (**`1.94×` slower**: `2.29–2.34 ms` vs `1.18 ms`) on extreme generic-`pow` flat regimes such as **$\alpha = 1.25, \sigma = 0.3$ where 32% of `V` rows (`20,723 / 65,536`) are active**. You can detect fallback heads at runtime via `out, stats = certsplash_decode(..., return_stats=True)` (`stats["fallback_heads"]`, `stats["max_cand_count"]`).
+     - *Realistic HBM ceiling & fallback slowdown:* On a single NVIDIA L4, Launch 1 moves `K` + `SCORES_BUF` writes at ~198–235 GB/s vs ~227–260 GB/s for dense SDPA/FlashInfer, placing the realistic sparse-head ceiling at **~1.6–1.7×** (achieved **1.21×–1.57×** vs contiguous SDPA and **1.19×–1.62×** vs paged FlashInfer across `4K–128K`, `B=1..8`; **1.47×–1.57×** / **1.50×–1.62×** at `16K–128K`). Under the eager default (`use_split_max_lb=True`), all tested $\alpha \in \{1.5, 2.0\}$ flat-logit fallback cases remain faster than dense SDPA (**`0.76–0.87 ms`** vs `1.184 ms`; `0.88–1.07 ms` with LB off); exact mode runs slower than dense SDPA (**`1.98×` slower** under the eager default: `2.344 ms` vs `1.184 ms`; `2.291 ms` / `1.94×` slower with LB off) on extreme generic-`pow` flat regimes such as **$\alpha = 1.25, \sigma = 0.3$ where 32% of `V` rows (`20,723 / 65,536`) are active**. You can detect fallback heads at runtime via `out, stats = certsplash_decode(..., return_stats=True)` (`stats["fallback_heads"]`, `stats["max_cand_count"]`).
    - **CUDA-Graph capturability**: `CertPagedKVCache.append()` uses a single zero-sync fixed-grid fused append + conditional metadata refresh kernel with an in-kernel capacity overflow guard (writes beyond `capacity_tokens` are dropped safely, `seq_lens` is clamped, and `overflow_flag` is set). With preallocated `max_seq_len` and static I/O buffers, Split-K `mode="exact"` (`live_pages > 32`) reads `seq_lens` dynamically from GPU and captures/replays with both `append_cache=True` and `append_cache=False` (call `cache.sync_host()` after graph replays to sync host `seq_lens_host` and check `overflow_flag`); short-context exact (`live_pages <= 32`), `mode="topk"`, and `mode="certified"` capture with `append_cache=False`.
    - Also provides `mode="topk"` (GQA-grouped page scoring + register-SRAM decode) and `mode="certified"` (per-head Exact Support Certificate repair for clustered KV / Needle-in-a-Haystack).
 
@@ -51,7 +51,7 @@ out.sum().backward()
 cache = CertPagedKVCache(page_size=16, max_seq_len=65536)
 cache.initialize(k_prefill, v_prefill)  # [B, H_kv, S, D]
 
-# Exact global entmax (no approximation beyond FP16 rounding, 0 metadata; zero-sync append & CUDA-Graphable with preallocated max_seq_len)
+# Exact global entmax (no approximation beyond FP16 rounding, no persistent metadata; zero-sync append & CUDA-Graphable with preallocated max_seq_len)
 out_exact, stats = certsplash_decode(q_step, cache, k_new, v_new, alpha=1.5, mode="exact", return_stats=True)
 # Check for flat-logit fallback heads (e.g. generic-pow alpha=1.25 with dense active V support):
 # stats["fallback_heads"] > 0 or stats["max_cand_count"] > 1024
@@ -98,16 +98,16 @@ Measured on a single **NVIDIA L4** GPU (SM 8.9, 48 MB L2, ~300 GB/s HBM2e peak, 
 
 In-place candidate compaction + 16-bin histogram warm-start + 16-row-batched active-`V` gather + single-`log2/exp2` generic moments cut Launch 2 by **3.8×–7.8×**. Same-seed A/B comparing `LB=False`, `LB=lazy`, and **`LB=True (eager, default)`** confirms eager LB beats lazy LB on both peaked heads (fewer Pass-1 candidate writes: `0.055` vs `0.074 ms`) and borderline/overflowing heads (no second score scan: `0.081` vs `0.161 ms` at `σ=1.0, α=1.5`; `0.066` vs `0.113 ms` at `σ=0.3, α=2.0`), with identical FP64-oracle accuracy across all modes:
 
-| `σ` | `α` | `LB` | `fb` / `max_c` (`max_act`) | Old L2 → **New L2 ms** | Old Total → **New Total ms** | vs Dense SDPA (`1.18 ms`) | Exact FP64 Err (`abs` / `rel_inf` / `rel_L2`) |
+| `σ` | `α` | `LB` | `fb` / `max_c` (`max_act`) | Old L2 → **New L2 ms** | Old Total → **New Total ms** | vs Dense SDPA (`1.184 ms`) | Exact FP64 Err (`abs` / `rel_inf` / `rel_L2`) |
 |---:|---:|---|---|---:|---:|---:|---|
-| 2.5 | 1.50 | False / **Eager** | `0/32` / `79` → **`20`** | — / `0.074` → **`0.055`** | — / `0.771` → **`0.751`** | **1.57× faster** | `9.58e-4` / `2.80e-4` / `1.79e-4` |
-| 1.0 | 1.50 | False | `7/32` / `2,069` (`49`) | 1.165 → **0.182** *(6.4×)* | 1.863 → **0.879** | **1.34× faster** | `7.79e-4` / `2.77e-4` / `2.04e-4` |
+| 2.5 | 1.50 | False / **Eager** | `0/32` / `79` → **`20`** | — / `0.074` → **`0.055`** | — / `0.771` → **`0.751`** | **1.58× faster** | `9.58e-4` / `2.80e-4` / `1.79e-4` |
+| 1.0 | 1.50 | False | `7/32` / `2,069` (`49`) | 1.165 → **0.182** *(6.4×)* | 1.863 → **0.879** | **1.35× faster** | `7.79e-4` / `2.77e-4` / `2.04e-4` |
 | 1.0 | 1.50 | **Eager** *(vs Lazy)* | `0/32` / **`106`** *(1,018<sup>‡</sup>)* | — / **`0.081`** *(0.161)* | — / **`0.777`** *(0.857)* | **1.52× faster** | `7.79e-4` / `2.77e-4` / `2.04e-4` |
 | 0.3 | 1.50 | False | `32/32` / `65,381` (`296`) | 1.389 → **0.368** *(3.8×)* | 2.087 → **1.066** | **1.11× faster** | `1.76e-4` / `3.00e-4` / `2.08e-4` |
 | 0.3 | 1.50 | **Eager** | `32/32` / `6,684` (`296`) | 1.343 → **0.171** *(7.8×)* | 2.040 → **0.868** | **1.36× faster** *(2.15× L2 vs noLB)* | `1.76e-4` / `3.00e-4` / `2.08e-4` |
 | 0.3 | 2.00 | False | `31/32` / `19,990` (`22`) | 1.257 → **0.205** *(6.1×)* | 1.956 → **0.902** | **1.31× faster** | `4.86e-4` / `2.51e-4` / `2.06e-4` |
 | 0.3 | 2.00 | **Eager** *(vs Lazy)* | `0/32` / **`49`** *(989<sup>‡</sup>)* | — / **`0.066`** *(0.113)* | — / **`0.763`** *(0.810)* | **1.55× faster** | `4.86e-4` / `2.51e-4` / `2.06e-4` |
-| 0.3 | 1.25 | False / **Eager** | `32/32` / `65,536` (`20,723`) | 4.472 → **`1.594` / `1.646`** | 5.171 → **`2.291` / `2.344`** | **1.94×–1.99× slower** *(32% V rows active + `pow`)* | **`3.00e-5` / `2.82e-4` / `2.07e-4`** |
+| 0.3 | 1.25 | False / **Eager** | `32/32` / `65,536` (`20,723`) | 4.472 → **`1.594` / `1.646`** | 5.171 → **`2.291` / `2.344`** | **1.94× / 1.98× slower** *(32% V rows active + `pow`)* | **`3.00e-5` / `2.82e-4` / `2.07e-4`** |
 
 *<sup>‡</sup>Under lazy LB, overflowing heads drop to the exact same `106` / `49` counts as eager LB, while non-overflowing heads (`<= 1,024`) skip LB (keeping `1,018` / `989`) and overflowing heads pay a second score scan (+47–80 µs). Eager LB avoids both and is therefore the default.*
 
@@ -138,15 +138,38 @@ CertSplash computes **exact** $\alpha$-entmax, which is a *different attention o
 | Prose PPL (2,048 tok) | **3.15** | 3.22 | 3.43 | 4.15 | 5.77 | 14.81 |
 | Next-token Top-1 Agreement | 100.0% | 94.5% | 90.5% | 81.9% | 71.5% | 52.0% |
 
-### 4. Real `Qwen/Qwen2.5-1.5B` Layer 14 Prefill & Training (`B=1, Hq=12, Hkv=2, D=128, fp16, causal, alpha=1.5`)
+### 4. Post-Hoc `Qwen/Qwen2.5-1.5B` Layer 14 Prefill & Training (`B=1, Hq=12, Hkv=2, D=128, fp16, causal, alpha=1.5`)
 
-| `N_CTX` | `bmask` Active Tiles | Prefill: SDPA / AS2(`n=2`) / **CS(`n=2`)** | Prefill vs AS2 | Training: SDPA / AS2(`n=2`) / **CS(`n=2`)** | Train vs AS2 / SDPA |
+| `N_CTX` | `bmask` Active Tiles | Prefill: SDPA / AS2(`n=2`) / **CS(`n=2`)** | Prefill vs AS2 / SDPA | Training: SDPA / AS2(`n=2`) / **CS(`n=2`)** | Train vs AS2 / SDPA |
 |---:|---:|---:|---:|---:|---:|
-| 1,024 | — | 0.097 / 0.461 / **0.338 ms** | **1.36×** | 0.620 / 1.439 / **1.302 ms** | **1.11×** / 0.48× |
-| 2,048 | — | 0.239 / 1.032 / **0.799 ms** | **1.29×** | 0.994 / 2.116 / **2.041 ms** | **1.04×** / 0.49× |
-| 4,096 | 24.54% | 0.782 / 3.184 / **1.736 ms** | **1.83×** | 4.083 / 5.516 / **4.204 ms** | **1.31×** / 0.97× |
-| 8,192 | 13.30% | 3.219 / 11.164 / **5.127 ms** | **2.18×** | 14.912 / 17.269 / **10.985 ms** | **1.57×** / **1.36×** |
-| 16,384 | 8.19% | 14.447 / 42.202 / **18.076 ms** | **2.33×** | 56.300 / *(>3m compile)* / **31.067 ms** | — / **1.81×** |
+| 1,024 | — | 0.097 / 0.461 / **0.338 ms** | **1.36×** / 0.29× | 0.620 / 1.439 / **1.302 ms** | **1.11×** / 0.48× |
+| 2,048 | — | 0.239 / 1.032 / **0.799 ms** | **1.29×** / 0.30× | 0.994 / 2.116 / **2.041 ms** | **1.04×** / 0.49× |
+| 4,096 | 24.54% | 0.782 / 3.184 / **1.736 ms** | **1.83×** / 0.45× | 4.083 / 5.516 / **4.204 ms** | **1.31×** / 0.97× |
+| 8,192 | 13.30% | 3.219 / 11.164 / **5.127 ms** | **2.18×** / 0.63× | 14.912 / 17.269 / **10.985 ms** | **1.57×** / **1.36×** |
+| 16,384 | 8.19% | 14.447 / 42.202 / **18.076 ms** | **2.33×** / 0.80× | 56.300 / *(>3m compile)* / **31.067 ms** | — / **1.81×** |
+
+*Note:* Prefill remains slower than FlashAttention-2 SDPA at every measured length (`3.48×` slower at 1K down to `1.25×` at 16K), and training is slower at $\le 4\text{K}$ (`0.48×–0.97×`), overtaking SDPA at 8K–16K (`1.36×–1.81×`). Adding `return_stats: bool = False` compiles out completely via `TRACK_PRUNE_STATS: tl.constexpr = False`, leaving the $\alpha = 1.5$ prefill/training kernels unchanged.
+
+### 5. Certified Exact-Q8 (`mode="exact_q8"`), Shared-KV ($K = V$), Diffuse Optimizations, & Live `EntmaxKV` Comparison
+
+- **Diffuse-Regime Optimizations:** Added pure-FMA polynomial specializations for $\alpha = 1.25$ ($\beta = 4$) and $\alpha = 1.2$ ($\beta = 5$) in `certsplash/entmax_ops.py` (eliminating SFU `log2/exp2`), plus an `n_act <= 1024` crossover gate in `certsplash/decode_attn.py` that routes truly diffuse KV groups (`n_act > 1024`) to a GQA-grouped Split-K FP32 `V` contraction (`_splitk_exact_diffuse_v_kernel` + `_splitk_exact_diffuse_reduce_kernel`). On L4 (`S=65,536, σ=0.3, α=1.25`), post-L1 latency dropped from `1.646 ms` → **`1.007 ms`** (**1.63× faster**, total `2.344` → **`1.713 ms`**) with exact FP64 oracle agreement (`3.00e-5`).
+- **First-Class Shared-KV ($K = V$, arXiv:2606.04032):** `CertPagedKVCache(..., shared_kv=True)` allocates `[1, num_blocks, page_size, H_kv, D]` (**2.0× KV-cache VRAM reduction**), aliases `v_cache` to `k_cache`, supports `initialize(k)` / `append(k_new)` with `v_new=None`, and skips redundant `V` writes. Under `K = V`, 1-pass Softmax `SDPA(K, K)` reuses `K` in SRAM as `V` for free (`1.0 × B_K` HBM floor: `0.678 ms` at 65K, `1.181 ms` at 128K), matching FP16 `CS-Exact`'s `1.0 × B_K` scan.
+- **Certified Exact-Q8 (`mode="exact_q8"`):** Breaks below **both** `SDPA(K, V)` (`2 B_K`) and Shared-KV `SDPA(K, K)` (`1 B_K`) with **zero approximation beyond FP16/FP32 rounding**: Launch 1 scans a contiguous HND INT8 shadow cache (`0.5 B_K`) via native **INT8×INT8 Tensor Cores** (`tl.dot(q_i8, tl.trans(k_q8))`) with provable Cauchy-Schwarz error bounds $\delta = (\alpha - 1)(\|\hat{q}\|_2\|k - \hat{k}\|_2 + \|q - \hat{q}\|_2\|k\|_2)/\sqrt{d}$; Launch 2 re-scores **only** the tiny certified candidate superset against exact FP16 `K_CACHE`, solves exact $\tau^*$ in registers, and gathers only active `V` rows. Verified on L4 (`err_q8 == err_fp16` to all 3 digits across $\alpha \in \{1.25, 1.5, 2.0\}$, CUDA-Graph `append_cache=True` `rel_inf = 2.83e-4`):
+
+| Config (`Llama-3-8B`, $\sigma=2.5, \alpha=1.5$) | `SDPA(K, V)` | `SDPA(K, K)` | `CS-Exact(FP16)` | **`CS-Exact-Q8` (sep / sh)** | **vs `SDPA(K,V)`** | **vs `SDPA(K,K)`** |
+|---|---:|---:|---:|---:|---:|---:|
+| `B=1, S=16,384` | 0.371 ms | 0.194 ms | 0.242 ms | **0.165 / 0.171 ms** | **2.25×** | **1.13×** |
+| `B=1, S=32,768` | 0.679 ms | 0.375 ms | 0.468 ms | **0.299 / 0.298 ms** | **2.27×** | **1.26×** |
+| `B=1, S=65,536` | 1.187 ms | 0.678 ms | 0.788 ms* | **0.542 / 0.628 ms** | **2.19×** | **1.08×** *(1.25× sep)* |
+| `B=1, S=131,072` | 2.192 ms | 1.181 ms | 1.435 ms* | **0.941 / 1.116 ms** | **2.33×** | **1.06×** *(1.25× sep)* |
+| `B=4, S=65,536` | 4.215 ms | 2.186 ms | 2.715 ms* | **1.669 / 1.990 ms** | **2.53×** | **1.10×** *(1.31× sep)* |
+| `B=8, S=65,536` | 8.254 ms | 4.291 ms | 5.314 ms* | **3.243 / 3.849 ms** | **2.55×** | **1.12×** *(1.32× sep)* |
+
+*\*`CS-Exact(FP16)` from `bench_fallback_and_scaling.py` (64-CTA baseline; `decode_attn.py` now targets 256 CTAs for both FP16 and Q8).*
+
+- **Direct `EntmaxKV` Comparison (NVIDIA L4, `bench_vs_baselines.py`):**
+  - Real `Qwen2.5-1.5B` post-RoPE decode (L2-hot): `CS-Exact` (`0.017 / 0.039 ms` at `4K / 16K`) outperforms `EntmaxKV-TopK` (`0.036 / 0.055 ms`) and `EntmaxKV-Gaussian` (`0.043 / 0.047 ms`).
+  - Unclustered `Llama-3-8B` (`32K–64K`, CUDA-Graph): `CS-TopK` (`0.092 / 0.113 ms`) beats `EntmaxKV-TopK` (`0.109 / 0.170 ms`, **1.50×** at 64K) and `EntmaxKV-Gaussian` (`0.285 / 0.397 ms`), while `CS-Exact` beats `SDPA` by **1.57×–2.39×** (`16K–64K`).
 
 ---
 
@@ -156,6 +179,9 @@ CertSplash computes **exact** $\alpha$-entmax, which is a *different attention o
 python benchmarks/verify_correctness.py
 python benchmarks/bench_vs_baselines.py
 python benchmarks/bench_fallback_and_scaling.py
+python benchmarks/bench_shared_kv.py
+python benchmarks/bench_cert_q8.py
+python benchmarks/bench_cert_q8_real_llm.py
 ```
 
 For a full audit log of post-v0.4 kernel fixes, flat-logit & fallback benchmarks, and manuscript revision notes, see [`docs/PAPER_REVISION_NOTES.md`](docs/PAPER_REVISION_NOTES.md).

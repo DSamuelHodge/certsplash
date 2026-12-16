@@ -92,8 +92,9 @@ def bench_cert_q8(device: str, l2_flush: torch.Tensor):
         t_sdpa_kk = time_cold_l2_graph(lambda: F.scaled_dot_product_attention(q, k, k, enable_gqa=True), l2_flush)
 
         # Separate (K, V) + INT8 K shadow
-        c_sep = CertPagedKVCache(page_size=ps, shared_kv=False, quantize_k=True)
+        c_sep = CertPagedKVCache(page_size=ps, max_seq_len=S, shared_kv=False, quantize_k=True)
         c_sep.initialize(k, v)
+        torch.cuda.synchronize()
         out = torch.empty_like(q)
         t_fp16 = time_cold_l2_graph(
             lambda: certsplash_decode(q, c_sep, out=out, alpha=1.5, mode="exact", append_cache=False),
@@ -110,20 +111,28 @@ def bench_cert_q8(device: str, l2_flush: torch.Tensor):
         )
         _, st_q8 = certsplash_decode(q, c_sep, out=out, alpha=1.5, mode="exact_q8", append_cache=False, return_stats=True)
         del c_sep
+        gc.collect()
+        torch.cuda.empty_cache()
 
         # Shared-KV (K = V) + INT8 K shadow (0.75x VRAM of separate FP16 K,V!)
-        c_sh = CertPagedKVCache(page_size=ps, shared_kv=True, quantize_k=True)
+        c_sh = CertPagedKVCache(page_size=ps, max_seq_len=S, shared_kv=True, quantize_k=True)
         c_sh.initialize(k)
+        torch.cuda.synchronize()
         t_q8_sh = time_cold_l2_graph(
             lambda: certsplash_decode(q, c_sh, out=out, alpha=1.5, mode="exact_q8", append_cache=False),
             l2_flush,
+        )
+        l1_sh, l2_sh = profile_l1_l2(
+            lambda: certsplash_decode(q, c_sh, out=out, alpha=1.5, mode="exact_q8", append_cache=False),
+            l2_flush,
+            iters=5,
         )
         del c_sh, q, k, v, out
 
         print(
             f"  B={B:<2} S={S:<6} | SDPA(KV/KK)={t_sdpa_kv:.3f}/{t_sdpa_kk:.3f}ms | "
             f"CS-FP16={t_fp16:.3f}ms | CS-Q8(sep/sh)={t_q8_sep:.3f}/{t_q8_sh:.3f}ms "
-            f"(L1={l1_q8:.3f}/L2={l2_q8:.3f}, max_c={st_q8['max_cand_count']}) | "
+            f"(sep L1={l1_q8:.3f}/L2={l2_q8:.3f}, sh L1={l1_sh:.3f}/L2={l2_sh:.3f}, max_c={st_q8['max_cand_count']}) | "
             f"vs SDPA-KV={t_sdpa_kv / t_q8_sep:.2f}x | vs SDPA-KK={t_sdpa_kk / t_q8_sh:.2f}x"
         )
 

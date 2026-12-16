@@ -145,3 +145,33 @@ This document records all kernel fixes, verification findings, and benchmark upd
   - 16-layer sum: `SDPA = 3.248 ms` vs `OFF = 3.137 ms (1.04×)`, `LAZY = 3.149 ms (1.03×)`, **`EAGER = 3.105 ms (1.05×)`**.
   - Overflowing layers: `L8` (`6/32` overflow `2895->793`: SDPA `0.200`, Eager `0.216 ms` = `0.93×`, Lazy `0.234 ms`); `L11` (`1/32`, `1199->360`: SDPA `0.204`, Eager `0.196 ms` = `1.04×`, Lazy `0.219 ms`); `L14` (`1/32`, `1037->272`: SDPA `0.204`, Eager `0.194 ms` = `1.05×`, Lazy `0.213 ms`).
 - Reproducible script added at `benchmarks/bench_fallback_and_scaling.py`.
+
+---
+
+## 6. Round-4 Engineering & Verification Log (Diffuse Physics, Shared-KV Roofline, Certified Exact-Q8, & Live `EntmaxKV`)
+
+### 6.1 Diffuse-Regime Optimizations (`certsplash/entmax_ops.py`, `certsplash/decode_attn.py`)
+- **Pure-FMA polynomial specializations** added for $\alpha = 1.25$ ($\beta = 4$) and $\alpha = 1.2$ ($\beta = 5$) in `_entmax_moments` and `_entmax_prob`, eliminating SFU `log2/exp2` calls in both prefill and decode.
+- **Launch-1 `PAGE_MAX` emission** (reusing `ws["page_ub"]`) + **Launch-2 read-only `SCORES_BUF`** (removing `fb_pos`) + **`n_act <= 1024` crossover gate**: moderate-support heads finish in Launch-2 with 16-row batched `V` gather, while truly diffuse KV groups (`n_act > 1024`) dispatch to GQA-grouped Split-K FP32 `V` contraction (`_splitk_exact_diffuse_v_kernel` + `_splitk_exact_diffuse_reduce_kernel`; FP32 `tl.dot(..., input_precision="ieee")` required because diffuse weights average `~5e-5`, subnormal in FP16).
+- **L4 Verification (`S=65,536, σ=0.3`):**
+  - `α=1.25`: post-L1 latency dropped `1.646 → 1.007 ms` (**1.63× faster**), total `2.344 → 1.713 ms`, exact FP64 oracle error `3.00e-5`.
+  - `α=1.50`: total `1.048 ms` (**1.17× faster** than `SDPA(K, V) = 1.225 ms`), exact FP64 oracle error `1.76e-4`.
+  - All 7 suites in `benchmarks/verify_correctness.py` passed (`0.0e+00` CUDA-Graph replay, `4.88e-4` heterogeneous `B=3 append=True`).
+
+### 6.2 Live `EntmaxKV` Comparison (`benchmarks/bench_vs_baselines.py`, NVIDIA L4)
+- Resolved Colab Python 3.13.18 packaging constraint (`entmaxkv` metadata `<3.13`) via `--ignore-requires-python`; both `adasplash 0.2.0` and `entmaxkv 0.2.0` benchmarked live on L4:
+  - Real `Qwen2.5-1.5B` post-RoPE decode (L2-hot): `CS-Exact` (`0.017 / 0.039 ms` at `4K / 16K`) vs `EntmaxKV-TopK` (`0.036 / 0.055 ms`) and `EntmaxKV-Gaussian` (`0.043 / 0.047 ms`).
+  - Unclustered `Llama-3-8B` (`32K / 64K`): `CS-TopK` (`0.092 / 0.113 ms`) vs `EntmaxKV-TopK` (`0.109 / 0.170 ms`, **1.50×** at 64K) and `EntmaxKV-Gaussian` (`0.285 / 0.397 ms`).
+
+### 6.3 Shared-KV ($K = V$, arXiv:2606.04032) & The `1 B_K` Roofline Theorem (`benchmarks/bench_shared_kv.py`)
+- Implemented `CertPagedKVCache(..., shared_kv=True)`: `[1, num_blocks, page_size, H_kv, D]` (**2.0× KV VRAM reduction**), `v_cache` aliased to `k_cache`, `v_new=None` support in `initialize`/`append`, and conditional `V`-write skip in `_paged_append_and_refresh_kernel`.
+- **Roofline Finding:** Under separate `(K, V)`, 1-pass dense Softmax reads `2 B_K` while `CS-Exact(FP16)` reads `1 B_K` (`1.5×–1.6×` speedup). Under Shared-KV (`K = V`), 1-pass Softmax reuses `K` in SRAM as `V` for free (`SDPA(K, K)` jumps `1.75×–1.86×` to `0.677 ms` at 65K / `1.182 ms` at 128K), hitting the exact same `1 B_K` HBM floor. To beat `SDPA(K, K)` with exactness, a kernel must read `< 1 B_K`.
+
+### 6.4 Certified Exact-Q8 (`mode="exact_q8"`, `benchmarks/bench_cert_q8.py` & `bench_cert_q8_real_llm.py`)
+- **Algorithm:** `CertPagedKVCache(..., quantize_k=True)` maintains a contiguous **HND** INT8 shadow cache `k_q8` (`[num_blocks, H_kv, page_size, D]` int8) + FP16 `k_qscale`, `k_qres` (computed against exact FP16-rounded `scale_h`), and `k_qnorm`, updated inside the fused `_paged_append_and_refresh_kernel`.
+- **Launch 1 (`_splitk_cert_q8_k_scan_kernel`, 256 target CTAs):** Native **INT8×INT8 Tensor Core** `tl.dot(q_i8, tl.trans(k_q8))` (`0.5 B_K` HBM) with provable Cauchy-Schwarz error margin $\delta = (\alpha - 1)(\|\hat{q}\|_2\|k - \hat{k}\|_2 + \|q - \hat{q}\|_2\|k\|_2)/\sqrt{d}$, emitting certified upper bounds $z_{\text{hi}} = \hat{z} + \delta$ and split lower-bound maxima $\max(\hat{z} - \delta)$.
+- **Launch 2 (`_splitk_cert_q8_tau_v_kernel`):** Tightens $\tau_{\text{lo}}$ via `SPLIT_MAX_LB`, packs surviving candidates (`z_hi > t_lo`), re-scores **only** survivors against exact FP16 `K_CACHE`, solves exact $\tau^*$ in registers, and gathers only active `V` rows (exact FP16 diffuse fallback on `> 1024` survivors).
+- **L4 Verification (`53fcd99`, `σ=2.5, α=1.5`):**
+  - Exactness: `err_q8 == err_fp16` to all 3 significant digits across $\alpha \in \{1.25, 1.50, 2.00\}$ (`6.86e-4`, `9.43e-4`, `9.70e-4`); CUDA-Graph `append_cache=True` (`shared_kv=True, quantize_k=True`) passed with `rel_inf = 2.83e-4`.
+  - Cold-L2 speedup: **2.19×–2.55×** faster than `SDPA(K, V)` and **1.06×–1.32×** faster than Shared-KV `SDPA(K, K)` across `16K–128K`, `B=1..8` (`0.165 ms` at 16K, `0.299 ms` at 32K, `0.542 ms` at 65K, `0.941 ms` at 128K, `1.669 ms` at `B=4 65K`, `3.243 ms` at `B=8 65K`).
+- **Follow-up (ready for L4 run):** `target_ctas = 256` (with `max_useful_splits = max(1, live_pages // 8)`) extended to `mode="exact"` (FP16) as well; `benchmarks/bench_cert_q8.py` updated to synchronize/clear `_quantize_k_pages` temporaries and profile both `sep` and `sh` L1/L2 times; real-LLM audit script added at `benchmarks/bench_cert_q8_real_llm.py` (`Qwen2.5-1.5B` 28 layers + `entmax43-1B` 16 layers) and wired into `notebooks/certsplash_colab.ipynb` Section 10.

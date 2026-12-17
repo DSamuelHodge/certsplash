@@ -1243,7 +1243,7 @@ class _CertSplashAttentionFn(torch.autograd.Function):
             BLOCK_M=BLOCK_M,
             BLOCK_N=BLOCK_N,
             num_warps=4,
-            num_stages=3,
+            num_stages=2,
         )
 
         n_blocks_padded = n_int32s * 32
@@ -1306,7 +1306,7 @@ class _CertSplashAttentionFn(torch.autograd.Function):
             BLOCK_M=BLOCK_M,
             BLOCK_N=BLOCK_N,
             num_warps=4,
-            num_stages=3,
+            num_stages=2,
         )
 
         return dq, dk, dv, None, None, None, None, None, None, None, None
